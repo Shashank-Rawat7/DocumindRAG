@@ -49,6 +49,28 @@ pytest -x --lf               # stop at first failure / rerun last failures
 | `test_http_behavior.py` | rate limits, error handler, CORS, request-ID and security headers |
 | `test_environment.py` | test database wiring, migrated schema, test isolation |
 
+## Chat configuration
+
+Chat settings are read from the **process environment only**, never from `.env`. The application's
+`Settings` rejects unknown keys, so a chat variable in `.env` stops the app from starting.
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `CHAT_DAILY_TOKEN_LIMIT` | yes, no default | positive integer, the daily token limit (at least the largest single-request reservation) |
+| `GROQ_API_KEY` | yes | Groq API key; must not contain whitespace |
+| `CHAT_MODEL` | no | model name, defaults to `openai/gpt-oss-20b` |
+
+The application starts without these values: document upload and indexing do not need them, and
+only live chat is refused. A chat route validates them through `get_ready_chat_settings()`
+(`app/core/chat_readiness.py`), which caches a successful result and never caches a failure.
+
+Live chat is also refused while LangSmith tracing is enabled (`LANGSMITH_TRACING` or
+`LANGCHAIN_TRACING_V2`, and the two other names LangSmith reads), because live questions, retrieved
+passages and answers must not be sent to LangSmith. Tracing is never switched off silently: unset
+the variable. Questions are limited to 2,000 characters (Unicode code points) before a request is
+registered (`validate_question` in `app/rag/chat_request_validation.py`); the embedding model's own
+512-token limit is still enforced afterwards by the pipeline.
+
 ## Known limitations
 
 **File storage (local disk)**
