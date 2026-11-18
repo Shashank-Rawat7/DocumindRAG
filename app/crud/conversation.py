@@ -5,14 +5,17 @@ every function here is scoped to ``owner_id`` through the conversation, and a co
 is missing, owned by someone else, or whose id cannot exist is reported the same way (None or
 False), so a caller cannot tell the cases apart.
 
-None of these functions loads document text: citations are read from ``message_citations``
-alone and nothing joins ``documents``.
+Only ``get_citation_source`` reads document text (C10.2a), for one citation's own document.
+Everything else reads ``message_citations`` alone and nothing joins ``documents``.
 """
+
+from dataclasses import dataclass
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
+from app.models.document import Document
 from app.models.message import Message
 from app.models.message_citation import MessageCitation
 
@@ -98,3 +101,79 @@ def delete_conversation(db: Session, conversation_id: int, owner_id: int) -> boo
     )
     db.commit()
     return result.rowcount == 1
+
+
+@dataclass(frozen=True, slots=True)
+class CitationSource:
+    """A citation's stored snapshot plus its document, if the owner still has it.
+
+    ``document_found`` is False when the document is missing or not the owner's (the two are
+    deliberately indistinguishable). ``extracted_text`` is None when it is not stored.
+    """
+
+    ordinal: int
+    marker: int
+    document_id: int
+    chunk_index: int
+    start_offset: int
+    end_offset: int
+    page_start: int | None
+    page_end: int | None
+    span_sha256: str
+    source_version: int
+    source_sha256: str
+    document_found: bool
+    filename: str | None
+    extracted_text: str | None
+
+
+def get_citation_source(
+    db: Session, conversation_id: int, message_id: int, ordinal: int, owner_id: int
+) -> CitationSource | None:
+    """The citation addressed by (conversation, message, ordinal) and its document text.
+
+    None means the conversation is not the owner's, the message is not in it, or the citation
+    does not exist: one outcome for all three. The ids come from the path, never an offset or
+    a document id. Two queries: the citation through the ownership chain, then the cited
+    document (id, filename, extracted_text only) filtered on the same owner. The citation does
+    not depend on ``chunk_id``, so it stays addressable after the chunk is gone.
+    """
+    if not all(_can_exist(value) for value in (conversation_id, message_id, ordinal)):
+        return None
+    citation = db.execute(
+        select(
+            MessageCitation.ordinal,
+            MessageCitation.marker,
+            MessageCitation.document_id,
+            MessageCitation.chunk_index,
+            MessageCitation.start_offset,
+            MessageCitation.end_offset,
+            MessageCitation.page_start,
+            MessageCitation.page_end,
+            MessageCitation.span_sha256,
+            MessageCitation.source_version,
+            MessageCitation.source_sha256,
+        )
+        .select_from(Conversation)
+        .join(Message, Message.conversation_id == Conversation.id)
+        .join(MessageCitation, MessageCitation.message_id == Message.id)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == owner_id,
+            Message.id == message_id,
+            MessageCitation.ordinal == ordinal,
+        )
+    ).first()
+    if citation is None:
+        return None
+    document = db.execute(
+        select(Document.id, Document.filename, Document.extracted_text).where(
+            Document.id == citation.document_id, Document.owner_id == owner_id
+        )
+    ).first()
+    return CitationSource(
+        **citation._asdict(),
+        document_found=document is not None,
+        filename=None if document is None else document.filename,
+        extracted_text=None if document is None else document.extracted_text,
+    )

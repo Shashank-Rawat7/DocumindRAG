@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -48,3 +48,26 @@ class MessageResponse(BaseModel):
     content: str
     created_at: datetime
     citations: list[CitationResponse]
+
+
+class CitationSpanResponse(BaseModel):
+    """The verified source text of one persisted citation (C10.2a).
+
+    Every field but ``filename`` and ``text`` is the citation's stored snapshot, and
+    ``source_version`` is provenance only. ``text`` is returned only after the whole source
+    and the span both matched their stored SHA-256, so ``verified`` is always true.
+    """
+
+    document_id: int
+    filename: str
+    ordinal: int
+    marker: int
+    chunk_index: int
+    start_offset: int
+    end_offset: int
+    page_start: Optional[int]
+    page_end: Optional[int]
+    source_version: int
+    span_sha256: str
+    text: str
+    verified: Literal[True]

@@ -22,6 +22,13 @@ EXPECTED = {
     ("GET", "/api/v1/conversations/{conversation_id}", "conversations"),
     ("GET", "/api/v1/conversations/{conversation_id}/messages", "conversations"),
     ("DELETE", "/api/v1/conversations/{conversation_id}", "conversations"),
+    # C10.2a: the verified source text of one persisted citation (read only)
+    (
+        "GET",
+        "/api/v1/conversations/{conversation_id}/messages/{message_id}"
+        "/citations/{ordinal}/span",
+        "conversations",
+    ),
 }
 
 
