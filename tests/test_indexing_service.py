@@ -8,6 +8,9 @@ function opens its own transaction with ``db.begin()``. Helpers that inspect or
 change rows also use their own short-lived connections, so no test leaves a
 transaction open for the TRUNCATE in conftest's cleanup fixture.
 """
+import ast
+import collections
+import dataclasses
 import re
 import threading
 import uuid
@@ -27,6 +30,7 @@ from sqlalchemy.exc import (
 
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
+from app.crud import conversation as conversation_crud
 from app.models.chunk import DocumentChunk
 from app.models.document import Document
 from app.models.user import User
@@ -675,23 +679,135 @@ def test_service_functions_require_a_session_without_an_open_transaction():
     assert row_of(document_id).indexing_status is None
 
 
+EXTRACTED_TEXT_WRITE = re.compile(r"\bextracted_text\s*=(?!=)", re.IGNORECASE)
+# The one read-only exemption: the constructor of this plain dataclass, called by its bare name
+# inside the one function that fills it from a SELECT and never written back to documents.
+EXEMPT_MODULE = "app/crud/conversation.py"
+EXEMPT_FUNCTION = "get_citation_source"
+EXEMPT_CARRIER = "CitationSource"
+
+
+def read_only_keyword_lines(source, relative):
+    """Lines of ``extracted_text=`` keywords passed to the CitationSource constructor.
+
+    ``CitationSource(extracted_text=row.extracted_text)`` names its own field; it assigns
+    nothing to documents.extracted_text. The exemption needs ALL of: the file is
+    EXEMPT_MODULE, that file defines a top-level class named EXEMPT_CARRIER and a top-level
+    function named EXEMPT_FUNCTION, and the call sits inside that function and is the class
+    called by its bare name. ``other.CitationSource(...)``, the same call in any other file or
+    in any other function, a call with no such class or function in the file, and the keyword
+    on any other call (Document(...), .values(...), update) all still count.
+    """
+    if relative != EXEMPT_MODULE:
+        return []
+    tree = ast.parse(source)
+    if not any(isinstance(n, ast.ClassDef) and n.name == EXEMPT_CARRIER for n in tree.body):
+        return []
+    functions = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == EXEMPT_FUNCTION
+    ]
+    lines = []
+    for function in functions:
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == EXEMPT_CARRIER
+            ):
+                lines += [k.lineno for k in node.keywords if k.arg == "extracted_text"]
+    return lines
+
+
+def extracted_text_write_lines(source, relative):
+    """1-based numbers of the lines that look like a write to extracted_text."""
+    exempt = collections.Counter(read_only_keyword_lines(source, relative))
+    found = []
+    for number, line in enumerate(source.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        if len(EXTRACTED_TEXT_WRITE.findall(line)) > exempt[number]:
+            found.append(number)
+    return found
+
+
 def test_only_the_extraction_step_writes_extracted_text():
     """Invariant I-1 tripwire: nothing else in the application assigns extracted_text.
 
     Any new writer must also bump source_version in the same UPDATE; add it to
     ALLOWED only together with that logic.
+
+    Known limitation: the pattern needs ``=`` right after the name, so an augmented
+    assignment such as ``doc.extracted_text += x`` is not detected. Not fixed here.
     """
     allowed = {"app/core/processing.py", "app/models/document.py"}
-    assignment = re.compile(r"\bextracted_text\s*=(?!=)", re.IGNORECASE)
     offenders = []
     for folder in ("app", "scripts"):
         for path in sorted((PROJECT_ROOT / folder).rglob("*.py")):
             relative = path.relative_to(PROJECT_ROOT).as_posix()
             if relative in allowed:
                 continue
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-                if not line.lstrip().startswith("#") and assignment.search(line):
-                    offenders.append(f"{relative}:{number}")
+            source = path.read_text(encoding="utf-8")
+            offenders += [
+                f"{relative}:{n}" for n in extracted_text_write_lines(source, relative)
+            ]
     assert offenders == []
     processing = (PROJECT_ROOT / "app/core/processing.py").read_text(encoding="utf-8")
-    assert len(assignment.findall(processing)) == 1                              # the single extraction write
+    assert len(EXTRACTED_TEXT_WRITE.findall(processing)) == 1                    # the single extraction write
+
+
+CLASS = "class CitationSource:\n    pass\n"
+FILL = CLASS + "def get_citation_source():\n"  # the one function that may build it
+OTHER = CLASS + "def other_function():\n"  # any other function of the same module
+
+
+@pytest.mark.parametrize(
+    "relative, source, flagged",
+    [
+        # genuine writes: always flagged, in any file
+        (EXEMPT_MODULE, "doc.extracted_text = value", True),
+        ("app/api/other.py", "doc.extracted_text = value", True),
+        (EXEMPT_MODULE, "x = Document(extracted_text=value)", True),
+        (EXEMPT_MODULE, "stmt = update(Document).values(extracted_text=value)", True),
+        (EXEMPT_MODULE, "stmt = update(Document).values(extracted_text = value)", True),
+        (EXEMPT_MODULE, 'text("UPDATE documents SET extracted_text = :t")', True),
+        (EXEMPT_MODULE, "Other(extracted_text=row.extracted_text)", True),
+        # the intended constructor, inside get_citation_source of the intended module: exempt
+        (EXEMPT_MODULE, FILL + "    return CitationSource(a=1, extracted_text=row.extracted_text)", False),
+        (EXEMPT_MODULE, FILL + "    return CitationSource(\n        extracted_text=row.extracted_text,\n    )", False),
+        # the exemption does not cover anything else on the same line or nearby
+        (EXEMPT_MODULE, FILL + "    CitationSource(extracted_text=r.x); doc.extracted_text = v", True),
+        (EXEMPT_MODULE, FILL + "    CitationSource(extracted_text=a)\n    y = Document(extracted_text=b)", True),
+        # a bare-name call in a different function of the same module is not exempt
+        (EXEMPT_MODULE, OTHER + "    return CitationSource(extracted_text=row.extracted_text)", True),
+        (EXEMPT_MODULE, FILL + "    pass\n" + "def other_function():\n    return CitationSource(extracted_text=x)", True),
+        (EXEMPT_MODULE, CLASS + "x = CitationSource(extracted_text=row.extracted_text)", True),  # module level
+        # a look-alike is not the constructor
+        (EXEMPT_MODULE, FILL + "    return OtherModule.CitationSource(extracted_text=row.extracted_text)", True),
+        (EXEMPT_MODULE, FILL + "    return pkg.mod.CitationSource(extracted_text=row.extracted_text)", True),
+        (EXEMPT_MODULE, "def get_citation_source():\n    return CitationSource(extracted_text=row.extracted_text)", True),  # no class here
+        (EXEMPT_MODULE, "def f():\n    class CitationSource:\n        pass\n    def get_citation_source():\n        CitationSource(extracted_text=v)", True),  # not top level
+        (EXEMPT_MODULE, CLASS + "class K:\n    def get_citation_source(self):\n        CitationSource(extracted_text=v)", True),  # a method, not the function
+        # the same call in any other file is not exempt
+        ("app/api/other.py", FILL + "    return CitationSource(extracted_text=row.extracted_text)", True),
+        ("app/crud/document.py", FILL + "    return CitationSource(extracted_text=row.extracted_text)", True),
+        # not writes at all
+        (EXEMPT_MODULE, "x = row.extracted_text == other", False),
+        (EXEMPT_MODULE, "# doc.extracted_text = value", False),
+    ],
+)
+def test_the_extraction_scanner_exempts_only_the_citation_source_constructor(
+    relative, source, flagged
+):
+    assert bool(extracted_text_write_lines(source, relative)) is flagged
+
+
+def test_the_exempt_constructor_is_a_plain_dataclass_used_exactly_once():
+    assert callable(getattr(conversation_crud, EXEMPT_FUNCTION))
+    carrier = getattr(conversation_crud, EXEMPT_CARRIER)
+    assert carrier.__module__ == "app.crud.conversation"
+    assert dataclasses.is_dataclass(carrier)
+    assert not hasattr(carrier, "__table__")  # not a mapped model
+    source = (PROJECT_ROOT / EXEMPT_MODULE).read_text(encoding="utf-8")
+    assert len(read_only_keyword_lines(source, EXEMPT_MODULE)) == 1  # the one SELECT result
+    assert extracted_text_write_lines(source, EXEMPT_MODULE) == []
