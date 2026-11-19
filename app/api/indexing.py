@@ -11,6 +11,7 @@ from fastapi import (
 from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import Session
 
+from app.api.openapi_responses import INDEXING_REQUEST, INDEXING_STATUS
 from app.core.database import SessionLocal, get_db
 from app.core.deps import get_current_user
 from app.core.rate_limit import limiter
@@ -65,7 +66,11 @@ def _read_status(db: Session, document_id: int, owner_id: int):
     return db.execute(statement).first()
 
 
-@router.get("/documents/{document_id}/indexing", response_model=IndexingStatusResponse)
+@router.get(
+    "/documents/{document_id}/indexing",
+    response_model=IndexingStatusResponse,
+    responses=INDEXING_STATUS,
+)
 def get_indexing_status(
     document_id: int,
     db: Session = Depends(get_db),
@@ -180,6 +185,7 @@ def _respond(
     "/documents/{document_id}/indexing",
     response_model=IndexingRequestResponse,
     status_code=202,
+    responses=INDEXING_REQUEST,
 )
 @limiter.shared_limit("5/minute", scope="documents_indexing_post")
 def request_document_indexing(

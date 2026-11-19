@@ -3,6 +3,11 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
+from app.api.openapi_responses import (
+    CITATION_SPAN,
+    CONVERSATION_COLLECTION,
+    CONVERSATION_ITEM,
+)
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.rate_limit import limiter
@@ -36,7 +41,11 @@ _SPAN_SOURCE_CHANGED = "source_changed"
 _SPAN_INTEGRITY = "citation_integrity_error"
 
 
-@router.get("/conversations", response_model=list[ConversationResponse])
+@router.get(
+    "/conversations",
+    response_model=list[ConversationResponse],
+    responses=CONVERSATION_COLLECTION,
+)
 def list_conversations(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -46,7 +55,11 @@ def list_conversations(
     return crud.list_conversations(db, owner_id=current_user.id, skip=skip, limit=limit)
 
 
-@router.get("/conversations/{conversation_id}", response_model=ConversationResponse)
+@router.get(
+    "/conversations/{conversation_id}",
+    response_model=ConversationResponse,
+    responses=CONVERSATION_ITEM,
+)
 def get_conversation(
     conversation_id: int,
     db: Session = Depends(get_db),
@@ -61,6 +74,7 @@ def get_conversation(
 @router.get(
     "/conversations/{conversation_id}/messages",
     response_model=list[MessageResponse],
+    responses=CONVERSATION_ITEM,
 )
 def list_messages(
     conversation_id: int,
@@ -87,7 +101,11 @@ def list_messages(
     ]
 
 
-@router.delete("/conversations/{conversation_id}", status_code=204)
+@router.delete(
+    "/conversations/{conversation_id}",
+    status_code=204,
+    responses=CONVERSATION_ITEM,
+)
 def delete_conversation(
     conversation_id: int,
     db: Session = Depends(get_db),
@@ -100,6 +118,7 @@ def delete_conversation(
 @router.get(
     "/conversations/{conversation_id}/messages/{message_id}/citations/{ordinal}/span",
     response_model=CitationSpanResponse,
+    responses=CITATION_SPAN,
 )
 @limiter.limit("30/minute")
 def get_citation_span(

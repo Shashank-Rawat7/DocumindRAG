@@ -48,6 +48,7 @@ from app.api.chat_errors import (
     map_pipeline_outcome,
     map_registration_outcome,
 )
+from app.api.openapi_responses import ASK
 from app.core.chat_config import ChatSettings
 from app.core.database import get_db
 from app.core.rate_limit import limiter
@@ -93,7 +94,7 @@ def _message_response(
     )
 
 
-@router.post("/ask", response_model=AskResponse)
+@router.post("/ask", response_model=AskResponse, responses=ASK)
 @limiter.limit("5/minute")
 def ask(
     request: Request,

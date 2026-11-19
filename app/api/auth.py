@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
+from app.api.openapi_responses import AUTH_LOGIN, AUTH_PROTECTED, AUTH_REGISTER
 from app.core.rate_limit import limiter
 from sqlalchemy.orm import Session
 
@@ -12,7 +13,12 @@ from app.crud import user as crud
 router = APIRouter(prefix="/auth")
 
 
-@router.post("/register", response_model=UserResponse, status_code=201)
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=201,
+    responses=AUTH_REGISTER,
+)
 @limiter.limit("5/minute")
 def register(
     request: Request,
@@ -29,7 +35,7 @@ def register(
     return user
 
 
-@router.post("/login", response_model=Token)
+@router.post("/login", response_model=Token, responses=AUTH_LOGIN)
 @limiter.limit("5/minute")
 def login(
     request: Request,
@@ -43,7 +49,7 @@ def login(
     token = create_access_token(data={"sub": user.email})
     return Token(access_token=token, token_type="bearer")
 
-@router.delete("/me", status_code=204)
+@router.delete("/me", status_code=204, responses=AUTH_PROTECTED)
 def delete_me(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

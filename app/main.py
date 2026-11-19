@@ -3,6 +3,7 @@ from slowapi import _rate_limit_exceeded_handler
 from app.core.rate_limit import limiter
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.core.error_handlers import unhandled_exception_handler
+from app.core.openapi_contract import install_openapi_contract
 import logging
 
 logging.basicConfig(
@@ -19,6 +20,7 @@ from app.models import chat_request, chat_request_attempt, chunk, conversation, 
 from app.core.config import settings 
 
 app = FastAPI(title=settings.app_name)
+install_openapi_contract(app)
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)

@@ -14,6 +14,12 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.api.openapi_responses import (
+    DOCUMENT_COLLECTION,
+    DOCUMENT_DOWNLOAD,
+    DOCUMENT_ITEM,
+    DOCUMENT_UPLOAD,
+)
 from app.core import storage
 from app.core.database import get_db
 from app.core.deps import get_current_user
@@ -26,7 +32,12 @@ from app.schemas.document import DocumentCreate, DocumentResponse, DocumentUpdat
 
 router = APIRouter()
 
-@router.post("/documents", response_model=DocumentResponse, status_code=201)
+@router.post(
+    "/documents",
+    response_model=DocumentResponse,
+    status_code=201,
+    responses=DOCUMENT_COLLECTION,
+)
 def create_document(
     data: DocumentCreate,
     db: Session = Depends(get_db),
@@ -34,7 +45,12 @@ def create_document(
 ):
     return crud.create_document(db, data, owner_id=current_user.id)
 
-@router.post("/documents/upload", response_model=DocumentResponse, status_code=201)
+@router.post(
+    "/documents/upload",
+    response_model=DocumentResponse,
+    status_code=201,
+    responses=DOCUMENT_UPLOAD,
+)
 @limiter.limit("5/minute")
 def upload_document(
     request: Request,
@@ -77,7 +93,7 @@ def upload_document(
     return doc
 
 
-@router.get("/documents/{document_id}/download")
+@router.get("/documents/{document_id}/download", responses=DOCUMENT_DOWNLOAD)
 def download_document(
     document_id: int,
     db: Session = Depends(get_db),
@@ -93,7 +109,11 @@ def download_document(
 
     return FileResponse(path, filename=doc.filename)
 
-@router.get("/documents", response_model=list[DocumentResponse])
+@router.get(
+    "/documents",
+    response_model=list[DocumentResponse],
+    responses=DOCUMENT_COLLECTION,
+)
 def list_documents(
     skip: int = Query(0, ge=0),
     limit: int = Query(10, ge=1, le=100),
@@ -103,7 +123,11 @@ def list_documents(
     return crud.get_documents(db, owner_id=current_user.id, skip=skip, limit=limit)
 
 
-@router.get("/documents/{document_id}", response_model=DocumentResponse)
+@router.get(
+    "/documents/{document_id}",
+    response_model=DocumentResponse,
+    responses=DOCUMENT_ITEM,
+)
 def get_document(
     document_id: int,
     db: Session = Depends(get_db),
@@ -119,7 +143,11 @@ def get_document(
     return doc
 
 
-@router.patch("/documents/{document_id}", response_model=DocumentResponse)
+@router.patch(
+    "/documents/{document_id}",
+    response_model=DocumentResponse,
+    responses=DOCUMENT_ITEM,
+)
 def update_document(
     document_id: int,
     data: DocumentUpdate,
@@ -137,7 +165,7 @@ def update_document(
     return doc
 
 
-@router.delete("/documents/{document_id}", status_code=204)
+@router.delete("/documents/{document_id}", status_code=204, responses=DOCUMENT_ITEM)
 def delete_document(
     document_id: int,
     db: Session = Depends(get_db),
