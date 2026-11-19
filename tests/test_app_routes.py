@@ -1,5 +1,5 @@
-"""Route-table regression: the four original routers plus the C10.1 read-side conversations router
-(no chat POST route yet)."""
+"""Route-table regression: the four original routers, the C10.1 read-side conversations router
+and the C10.4 chat router (POST /ask only)."""
 
 from app.main import app
 
@@ -25,10 +25,14 @@ EXPECTED = {
     # C10.2a: the verified source text of one persisted citation (read only)
     (
         "GET",
-        "/api/v1/conversations/{conversation_id}/messages/{message_id}"
-        "/citations/{ordinal}/span",
+        (
+            "/api/v1/conversations/{conversation_id}/messages/{message_id}"
+            "/citations/{ordinal}/span"
+        ),
         "conversations",
     ),
+    # C10.4: answer a question (the only chat route)
+    ("POST", "/api/v1/ask", "chat"),
 }
 
 
@@ -41,7 +45,7 @@ def actual():
     return found
 
 
-def test_the_registered_routes_are_exactly_the_four_routers_and_the_conversations_router():
+def test_the_registered_routes_are_exactly_the_known_routers():
     assert actual() == EXPECTED
 
 
@@ -59,13 +63,16 @@ def test_the_routers_keep_their_tags_and_prefixes():
         "documents": {"documents"},
         "indexing": {"documents"},
         "conversations": {"conversations"},
+        "chat": {"ask"},
     }
 
 
-def test_there_is_no_chat_route_yet():
-    """C10.1 adds only read and delete routes for conversations: the chat POST is C10.4."""
+def test_the_only_chat_route_is_post_ask_and_conversations_stay_read_and_delete_only():
+    """C10.4 adds exactly POST /api/v1/ask; conversations keep only read and delete routes."""
+    chat_routes = {(m, p) for m, p, tag in actual() if tag == "chat"}
+    assert chat_routes == {("POST", "/api/v1/ask")}
     for method, path, tag in actual():
-        assert "chat" not in path and tag != "chat", path
+        assert "chat" not in path, path
         if "conversation" in path:
             assert tag == "conversations", path
             assert method in {"GET", "DELETE"}, (method, path)

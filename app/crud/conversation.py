@@ -84,6 +84,54 @@ def get_messages_with_citations(
     return [(message, by_message[message.id]) for message in messages]
 
 
+def get_message_pair_with_citations(
+    db: Session,
+    conversation_id: int,
+    user_message_id: int,
+    assistant_message_id: int,
+    owner_id: int,
+) -> (
+    tuple[tuple[Message, list[MessageCitation]], tuple[Message, list[MessageCitation]]]
+    | None
+):
+    """The user and assistant message of one answered request, each with its citations (C10.4).
+
+    None unless BOTH messages exist in this conversation, the conversation is the owner's, and
+    the roles are the expected ones (user, assistant). A conversation deleted after the answer
+    was published, a missing message and a foreign owner are one outcome. Two queries: the two
+    messages through the ownership chain, then every citation of both at once.
+    """
+    ids = (conversation_id, user_message_id, assistant_message_id)
+    if not all(_can_exist(i) for i in ids) or user_message_id == assistant_message_id:
+        return None
+    messages = {
+        m.id: m
+        for m in db.scalars(
+            select(Message)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(
+                Message.id.in_([user_message_id, assistant_message_id]),
+                Message.conversation_id == conversation_id,
+                Conversation.owner_id == owner_id,
+            )
+        ).all()
+    }
+    user = messages.get(user_message_id)
+    assistant = messages.get(assistant_message_id)
+    if user is None or assistant is None:
+        return None
+    if user.role != "user" or assistant.role != "assistant":
+        return None
+    by_message: dict[int, list[MessageCitation]] = {m.id: [] for m in messages.values()}
+    for citation in db.scalars(
+        select(MessageCitation)
+        .where(MessageCitation.message_id.in_(list(by_message)))
+        .order_by(MessageCitation.message_id.asc(), MessageCitation.ordinal.asc())
+    ).all():
+        by_message[citation.message_id].append(citation)
+    return (user, by_message[user.id]), (assistant, by_message[assistant.id])
+
+
 def delete_conversation(db: Session, conversation_id: int, owner_id: int) -> bool:
     """Delete the owner's conversation. True if a row was deleted.
 
