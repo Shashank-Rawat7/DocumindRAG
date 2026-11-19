@@ -6,7 +6,7 @@ Runs against documind_test. Rows are seeded with plain SQL that satisfies the C7
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal, engine
@@ -200,12 +200,27 @@ def test_day_is_decided_by_utc_not_by_the_timestamp_offset(owner):
 
 def test_session_time_zone_does_not_change_the_result(owner):
     add_attempt(owner, "succeeded", started=NOON, reserved=8, charged=8)
+    zone = "Pacific/Kiritimati"  # UTC+14, the furthest from UTC
+    seen = []
+
+    def set_local_zone(session, transaction, connection):
+        # Runs as get_daily_usage opens its own transaction, so the zone is local to that
+        # transaction: it ends with it, whether the assertions below pass or fail, and can
+        # never stay on the pooled connection for a later test.
+        connection.execute(text(f"SET LOCAL TIME ZONE '{zone}'"))
+        seen.append(connection.execute(text("SHOW TimeZone")).scalar_one())
+
     with SessionLocal() as db:
-        with db.begin():
-            db.execute(text("SET LOCAL TIME ZONE 'Pacific/Kiritimati'"))
-        db.execute(text("SET TIME ZONE 'Pacific/Kiritimati'"))
-        db.commit()
-        assert get_daily_usage(db, owner, DAY).total_tokens == 8
+        event.listen(db, "after_begin", set_local_zone)
+        try:
+            usage_in_other_zone = get_daily_usage(db, owner, DAY)
+        finally:
+            event.remove(db, "after_begin", set_local_zone)
+        assert seen == [zone]  # the calculation really ran under the other zone
+        assert usage_in_other_zone.total_tokens == 8
+        # and the zone did not stay on the connection
+        assert db.execute(text("SHOW TimeZone")).scalar_one() != zone
+        db.rollback()
 
 
 def test_other_days_are_excluded(owner):
