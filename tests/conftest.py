@@ -26,9 +26,10 @@ os.environ["ENVIRONMENT"] = "test"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app.api import documents as documents_api
+from app.api import documents as documents_api  # noqa: E402
 from app.core import storage  # noqa: E402
 from app.core.database import SessionLocal, engine  # noqa: E402
+from app.core.observability_config import _reset_recorder_cache  # noqa: E402
 from app.core.rate_limit import limiter  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -91,6 +92,17 @@ def _limiter_off():
     yield
     limiter.reset()
     limiter.enabled = True
+
+
+@pytest.fixture(autouse=True)
+def _observability_off(monkeypatch):
+    # O1.3: /ask records to a JSONL file when OBSERVABILITY_JSONL_PATH is set. No test may write
+    # to a real path picked up from the developer's environment, and the cached recorder must
+    # not leak between tests. monkeypatch restores the original environment afterwards.
+    monkeypatch.delenv("OBSERVABILITY_JSONL_PATH", raising=False)
+    _reset_recorder_cache()
+    yield
+    _reset_recorder_cache()
 
 
 @pytest.fixture(autouse=True)
