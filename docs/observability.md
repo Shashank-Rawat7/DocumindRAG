@@ -9,8 +9,10 @@ Code: `app/core/jsonl_recorder.py` (recorder and schema), `app/core/observabilit
 
 ## Turning it on and off
 
-Recording is configured through the **process environment only**, like the chat settings. Do not
-put it in `.env`: the application's settings reject unknown keys and would fail to start.
+Recording is configured through the **process environment only**. Unlike the chat settings
+(`GROQ_API_KEY`, `CHAT_DAILY_TOKEN_LIMIT`, `CHAT_MODEL`), which can come from `.env` or the process
+environment, `OBSERVABILITY_JSONL_PATH` is not a defined setting. Do not put it in `.env`: the
+application's settings reject unknown keys and would fail to start.
 
 | Variable | Meaning |
 |---|---|

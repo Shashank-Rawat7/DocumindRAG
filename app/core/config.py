@@ -1,7 +1,11 @@
 import re
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The default chat model has one definition, in chat_config. That module imports nothing from
+# here, so this import cannot be circular and does not run any chat validation.
+from app.core.chat_config import DEFAULT_MODEL
 
 _COMMIT_HASH = re.compile(r"[0-9a-f]{40}")
 
@@ -32,6 +36,15 @@ class Settings(BaseSettings):
     # heart-beaten in V1, so this must exceed the slowest expected build.
     indexing_lease_minutes: int = Field(default=15, ge=1)
 
+    # Chat settings (C9). All optional HERE so the application starts, and document upload and
+    # indexing keep working, without Groq credentials; only live chat is refused. They are
+    # validated for live chat by app/core/chat_config.py when a chat request needs them.
+    # The daily limit is deliberately a string: as an int field pydantic would accept "010",
+    # "+5" or "1.0" (and, in python mode, True), so chat_config applies the strict rule instead.
+    groq_api_key: SecretStr | None = None
+    chat_daily_token_limit: str | None = None
+    chat_model: str | None = DEFAULT_MODEL
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8"
@@ -54,4 +67,14 @@ class Settings(BaseSettings):
         return value
 
 
-settings = Settings()
+def load_settings() -> Settings:
+    """Build Settings from the current process environment and the .env file.
+
+    The module-level ``settings`` below is built this way once, at import. Chat readiness calls
+    this again, at request time, so that chat variables follow the same sources (the process
+    environment overrides .env) and a fix takes effect on the next call without a restart.
+    """
+    return Settings()
+
+
+settings = load_settings()

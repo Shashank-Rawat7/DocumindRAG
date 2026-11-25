@@ -4,7 +4,8 @@
 refuses live chat unless
 
 1. LangSmith tracing is off (fail closed, evaluated on EVERY call, never cached), and
-2. the chat settings are valid (``load_chat_settings``; the validated settings are cached).
+2. the chat settings are valid (``load_chat_settings``, which reads the application's central
+   ``Settings``: process environment and ``.env``; the validated settings are cached).
 
 Application startup does not depend on any of this: nothing here runs at import, and the app
 starts without Groq credentials (document upload and indexing keep working). Only live chat is
@@ -28,8 +29,8 @@ The variables are the four names the library reads: ``LANGSMITH_TRACING``,
 variables, never values; nothing is logged.
 
 The settings cache holds only a successful result. A failure is never cached, so fixing the
-environment takes effect on the next call. ``reset_chat_settings_cache`` clears the cache
-(tests, or a process that deliberately reloads its environment).
+environment (or ``.env``) takes effect on the next call. ``reset_chat_settings_cache`` clears
+the cache (tests, or a process that deliberately reloads its environment).
 
 Import is free of side effects: ``langsmith`` is imported lazily inside the check.
 

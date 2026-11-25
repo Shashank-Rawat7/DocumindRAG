@@ -2,14 +2,20 @@
 
 Design rules (C9.1):
 
-* Nothing here reads the environment at import time. ``load_chat_settings`` is a pure
-  function of the mapping it is given (the process environment by default), so importing
-  this module never requires chat variables and never imports ``app.core.config``.
+* Nothing here reads the environment, or imports ``app.core.config``, at import time. Importing
+  this module never requires chat variables.
 * ``CHAT_DAILY_TOKEN_LIMIT`` and ``GROQ_API_KEY`` are required and have no default. A
   missing or invalid value raises ``ChatConfigError``; chat must not run without them.
-* The variables are read from the *process environment only*. They must NOT be put in the
-  ``.env`` file: the application's existing ``Settings`` forbids unknown keys, so an extra
-  key there makes ``Settings()`` fail at import.
+* Where the values come from (Option B, central configuration). With no argument,
+  ``load_chat_settings`` asks the application's ``Settings`` class (app/core/config.py) for
+  ``groq_api_key``, ``chat_daily_token_limit`` and ``chat_model``, so these variables are
+  configured the same way as every other setting: the process environment, or the ``.env``
+  file, the environment winning. ``Settings`` is built lazily, when this function runs (the
+  import of ``app.core.config`` is inside the function), never at import of this module. The
+  chat fields are optional there, so the application starts without them and only live chat
+  is refused. All strict validation lives here, not in ``Settings``.
+* With a mapping argument, only that mapping is used (neither the environment nor ``.env``
+  is read). That is the pure form the tests use.
 
 Limits that are not environment-driven are module constants.
 
@@ -22,7 +28,6 @@ ceiling. The first version accepts that and relies on 429 handling (one bounded 
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -90,8 +95,7 @@ def _check_constants() -> None:
 _check_constants()
 
 
-def _read_daily_limit(environ: Mapping[str, str], problems: list[str]) -> int | None:
-    raw = environ.get(ENV_DAILY_TOKEN_LIMIT)
+def _read_daily_limit(raw: object, problems: list[str]) -> int | None:
     if raw is None:
         problems.append(f"{ENV_DAILY_TOKEN_LIMIT} is required and has no default")
         return None
@@ -122,8 +126,11 @@ def _read_daily_limit(environ: Mapping[str, str], problems: list[str]) -> int | 
     return value
 
 
-def _read_api_key(environ: Mapping[str, str], problems: list[str]) -> SecretStr | None:
-    raw = environ.get(ENV_GROQ_API_KEY)
+def _read_api_key(raw: object, problems: list[str]) -> SecretStr | None:
+    # ``Settings`` hands over a SecretStr; a mapping hands over a plain string. Both are
+    # checked as the same raw text. (A non-string, non-SecretStr value is still rejected.)
+    if isinstance(raw, SecretStr):
+        raw = raw.get_secret_value()
     if raw is None:
         problems.append(f"{ENV_GROQ_API_KEY} is required")
         return None
@@ -141,8 +148,7 @@ def _read_api_key(environ: Mapping[str, str], problems: list[str]) -> SecretStr 
     return SecretStr(raw)
 
 
-def _read_model(environ: Mapping[str, str], problems: list[str]) -> str | None:
-    raw = environ.get(ENV_MODEL)
+def _read_model(raw: object, problems: list[str]) -> str | None:
     if raw is None:
         return DEFAULT_MODEL
     if type(raw) is not str:
@@ -157,13 +163,53 @@ def _read_model(environ: Mapping[str, str], problems: list[str]) -> str | None:
     return raw
 
 
+def _central_values() -> tuple[object, object, object]:
+    """The raw (limit, key, model) from the application's ``Settings`` (env, then .env).
+
+    ``app.core.config`` is imported here, not at module level, so importing this module stays
+    free of any configuration or database work. ``Settings`` is built fresh, so a change to the
+    environment is seen by the next call (readiness caches only a success).
+
+    A ``Settings`` that cannot be built (some other setting is invalid) is reported by FIELD
+    NAME only: pydantic's own message carries the rejected input, which could be a secret.
+    """
+    from pydantic import ValidationError
+
+    try:
+        from app.core.config import load_settings
+
+        central = load_settings()
+    except ValidationError as exc:
+        names = sorted(
+            {
+                ".".join(str(part) for part in error["loc"]).upper()
+                for error in exc.errors(include_input=False, include_url=False)
+            }
+        )
+        raise ChatConfigError(
+            "invalid chat configuration: the application settings could not be loaded; check "
+            + ", ".join(names or ["the settings"])
+            + " (the values are not shown)"
+        ) from None
+    return central.chat_daily_token_limit, central.groq_api_key, central.chat_model
+
+
 def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings:
-    """Validate chat settings; raise ``ChatConfigError`` naming every problem found."""
-    source = os.environ if environ is None else environ
+    """Validate chat settings; raise ``ChatConfigError`` naming every problem found.
+
+    Without ``environ`` the values come from the central ``Settings`` (process environment and
+    ``.env``). With a mapping, only that mapping is used.
+    """
+    if environ is None:
+        raw_limit, raw_key, raw_model = _central_values()
+    else:
+        raw_limit = environ.get(ENV_DAILY_TOKEN_LIMIT)
+        raw_key = environ.get(ENV_GROQ_API_KEY)
+        raw_model = environ.get(ENV_MODEL)
     problems: list[str] = []
-    daily_limit = _read_daily_limit(source, problems)
-    api_key = _read_api_key(source, problems)
-    model = _read_model(source, problems)
+    daily_limit = _read_daily_limit(raw_limit, problems)
+    api_key = _read_api_key(raw_key, problems)
+    model = _read_model(raw_model, problems)
     if problems or daily_limit is None or api_key is None or model is None:
         raise ChatConfigError("invalid chat configuration: " + "; ".join(problems))
     return ChatSettings(

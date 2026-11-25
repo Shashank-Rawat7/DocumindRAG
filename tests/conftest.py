@@ -95,6 +95,18 @@ def _limiter_off():
 
 
 @pytest.fixture(autouse=True)
+def _no_dotenv_for_fresh_settings(monkeypatch):
+    # Chat readiness builds a fresh Settings() on each uncached call, which also reads the
+    # developer's real .env. A tester's GROQ_API_KEY or CHAT_DAILY_TOKEN_LIMIT there would then
+    # make "chat is not configured" tests pass or fail depending on the machine. The module-level
+    # `settings` was built at import and is unaffected. A test that wants a .env file sets
+    # env_file itself (its monkeypatch call runs after this fixture, so it wins).
+    from app.core.config import Settings
+
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+
+
+@pytest.fixture(autouse=True)
 def _observability_off(monkeypatch):
     # O1.3: /ask records to a JSONL file when OBSERVABILITY_JSONL_PATH is set. No test may write
     # to a real path picked up from the developer's environment, and the cached recorder must

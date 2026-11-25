@@ -233,7 +233,11 @@ class TestErrorReporting:
         for leaked in ("12 3456", "sk-secret", "bad model"):
             assert leaked not in message
 
-    def test_dotenv_file_is_not_consulted(self, tmp_path, monkeypatch):
+    def test_an_explicit_mapping_is_the_only_source_dotenv_is_not_consulted(
+        self, tmp_path, monkeypatch
+    ):
+        # The pure form: with a mapping, neither the environment nor .env is read. (Without a
+        # mapping the central Settings, and so .env, is the source: test_config_chat_settings.py.)
         (tmp_path / ".env").write_text(
             f"{ENV_DAILY_TOKEN_LIMIT}=100000\n{ENV_GROQ_API_KEY}={KEY}\n",
             encoding="utf-8",
