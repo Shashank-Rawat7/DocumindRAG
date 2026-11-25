@@ -1,17 +1,12 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter } from 'react-router-dom'
 
-import Register from './Register'
-import Login from './Login'
-import Documents from './Documents'
+import AppRoutes from './AppRoutes'
 
+// The browser router only. The routes live in AppRoutes so tests can mount them in a MemoryRouter.
 function App() {
   return (
     <BrowserRouter>
-      <Routes>
-        <Route path="/register" element={<Register />} />
-        <Route path="/login" element={<Login />} />
-        <Route path="/documents" element={<Documents />} />
-      </Routes>
+      <AppRoutes />
     </BrowserRouter>
   )
 }

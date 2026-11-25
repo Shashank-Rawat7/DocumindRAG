@@ -7,6 +7,10 @@ import {
   updateDocument,
   uploadDocument,
 } from './api'
+import { isAbortError } from './apiErrors'
+import { describeReadiness } from './documentReadiness'
+import { actionLabelFor, OUTCOME_MESSAGES, QUEUED_RECOVERY_NOTE } from './indexingRequest'
+import { useIndexingRequests } from './useIndexingRequests'
 
 // These mirror the backend (settings.allowed_extensions and max_upload_mb) so obvious mistakes are
 // caught before uploading. The backend still validates everything and has the final say.
@@ -76,8 +80,88 @@ function ProcessingStatus({ status, error }) {
   )
 }
 
+// The states that can still change by themselves: nothing here is refreshed, so the page says so.
+// "Refresh" only reads the stored status again; it does not start indexing.
+const CHANGING_STATES = ['queued', 'indexing', 'stalled']
+
+// Whether a COMPLETED document has been indexed (a separate fact from its extraction status above).
+// `entry` is what useIndexingStatuses holds for it: nothing yet (still being checked), or an answer
+// of the phase 'done', 'failed' or 'silent'. The wording says what is stored, never that an answer
+// of the chatbot will find or use the document. The backend's message is only ever a text node.
+function IndexingStatus({ entry }) {
+  if (entry === undefined) {
+    return <p>Checking index status...</p>
+  }
+
+  if (entry.phase === 'silent') {
+    // The session ended and the app is moving to the login page.
+    return null
+  }
+
+  if (entry.phase === 'failed') {
+    return <p>Index status could not be checked. Refresh the page to check again.</p>
+  }
+
+  const readiness = describeReadiness({ processingStatus: 'completed', indexing: entry.indexing })
+
+  return (
+    <>
+      <p>Index status: {readiness.label}</p>
+      {readiness.detail !== null && <p>Details: {readiness.detail}</p>}
+      {CHANGING_STATES.includes(readiness.state) && (
+        <p>This is the status when last checked. Refresh the page to check again.</p>
+      )}
+    </>
+  )
+}
+
+// The action offered for a COMPLETED document, and what its last request left behind. The button
+// stays mounted while a request is sent (disabled, marked busy), so focus is not lost; its
+// accessible name carries the filename, so the same action on several rows can be told apart.
+// Every text is fixed (indexingRequest.js): nothing from the backend is shown. A request's outcome
+// is only a request: 202 never says indexing has started or finished, so the status above is what
+// says where the document stands.
+function IndexingRequest({ filename, entry, requestState, onRequest }) {
+  const sending = requestState?.phase === 'sending'
+  const readiness =
+    entry?.phase === 'done'
+      ? describeReadiness({ processingStatus: 'completed', indexing: entry.indexing })
+      : null
+  const actionLabel = readiness === null ? null : actionLabelFor(readiness.state)
+  const buttonText = sending ? 'Requesting...' : actionLabel
+
+  const doneMessage =
+    requestState?.phase === 'done' && Object.hasOwn(OUTCOME_MESSAGES, requestState.outcome)
+      ? OUTCOME_MESSAGES[requestState.outcome]
+      : null
+  const failureMessage = requestState?.phase === 'failed' ? requestState.message : null
+
+  return (
+    <>
+      {buttonText !== null && (
+        <button
+          type="button"
+          onClick={onRequest}
+          disabled={sending}
+          aria-busy={sending}
+          aria-label={`${buttonText} (${filename})`}
+        >
+          {buttonText}
+        </button>
+      )}
+      {readiness?.state === 'queued' && !sending && <p>{QUEUED_RECOVERY_NOTE}</p>}
+      <div role="status">{doneMessage}</div>
+      {failureMessage !== null && <p role="alert">{failureMessage}</p>}
+    </>
+  )
+}
+
 function Documents() {
   const [documents, setDocuments] = useState([])
+
+  // One read-only request for each completed document (useIndexingStatuses.js), plus the POST that
+  // a click on "Index now" and its relatives sends (useIndexingRequests.js).
+  const { statuses: indexingStatuses, requestStates, requestIndexing } = useIndexingRequests(documents)
 
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
@@ -134,6 +218,11 @@ function Documents() {
             setDocuments(data)
             setError('')
             } catch (err) {
+            // Cancelled on purpose (the session ended): not a failure to show.
+            if (isAbortError(err)) {
+                return
+            }
+
             setError(err.message)
             } finally {
             setLoading(false)
@@ -210,8 +299,14 @@ function Documents() {
             return
           }
 
+          // Cancelled on purpose (the session ended): not a failure, so it is not counted towards
+          // giving up. This document is skipped for this tick.
+          if (isAbortError(err)) {
+            continue
+          }
+
           if (err.status === 401) {
-            // api.js has already cleared the token and is redirecting to the login page.
+            // The session has ended and the app is already moving to the login page.
             return
           }
 
@@ -271,6 +366,11 @@ function Documents() {
     setSuccess('Document created successfully!')
     setError('')
   } catch (err) {
+    // Cancelled on purpose (the session ended): not a failure to show.
+    if (isAbortError(err)) {
+      return
+    }
+
     setError(err.message)
   } finally {
     setCreating(false)
@@ -305,6 +405,11 @@ function Documents() {
       setFileInputKey((previousKey) => previousKey + 1)
       setSuccess('Document uploaded successfully!')
     } catch (err) {
+      // Cancelled on purpose (the session ended): not a failure to show.
+      if (isAbortError(err)) {
+        return
+      }
+
       setUploadError(err.message)
     } finally {
       setUploading(false)
@@ -338,6 +443,11 @@ function Documents() {
             setSuccess('Document updated successfully!')
             setError('')
         } catch (err) {
+            // Cancelled on purpose (the session ended): not a failure to show.
+            if (isAbortError(err)) {
+                return
+            }
+
             setError(err.message)
         } finally {
             setUpdating(false)
@@ -366,6 +476,11 @@ function Documents() {
 
     setError('')
   } catch (err) {
+    // Cancelled on purpose (the session ended): not a failure to show.
+    if (isAbortError(err)) {
+      return
+    }
+
     setError(err.message)
   } finally {
     setDeleting(false)
@@ -463,6 +578,31 @@ function Documents() {
               status={document.processing_status}
               error={document.processing_error}
             />
+
+            {document.processing_status === 'completed' && (
+              <IndexingStatus
+                entry={
+                  Object.hasOwn(indexingStatuses, document.id)
+                    ? indexingStatuses[document.id]
+                    : undefined
+                }
+              />
+            )}
+
+            {document.processing_status === 'completed' && (
+              <IndexingRequest
+                filename={document.filename}
+                entry={
+                  Object.hasOwn(indexingStatuses, document.id)
+                    ? indexingStatuses[document.id]
+                    : undefined
+                }
+                requestState={
+                  Object.hasOwn(requestStates, document.id) ? requestStates[document.id] : undefined
+                }
+                onRequest={() => requestIndexing(document.id)}
+              />
+            )}
 
             <button onClick={() => handleEdit(document)}>
                 Edit
