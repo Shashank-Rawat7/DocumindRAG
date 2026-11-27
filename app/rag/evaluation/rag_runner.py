@@ -215,6 +215,7 @@ def real_deps() -> RunnerDeps:  # pragma: no cover - touches the real database, 
         from sqlalchemy.orm import Session
 
         from app.core.config import settings as app_settings
+        from app.models import conversation as _conversation  # noqa: F401 - ``Message`` names ``Conversation``; the web app registers it via ``app.main``
         from app.rag import corpus_ingest as ci
         from app.rag.evaluation import pool, pool_db
 

@@ -385,3 +385,51 @@ def test_corpus_mapping_gets_the_embedding_id_and_never_the_composite_signature(
     assert seen["owner_id"] == 10 and seen["manifest"] == "the-manifest" and seen["documents"] == ("doc",)
     assert seen["expected_filenames"] == {"k1": "f1.txt"}
     assert keys == {7: "k1"}
+
+
+_MAPPER_SCRIPT = """
+import sys
+import types
+try:
+    import fastapi  # noqa: F401
+except ModuleNotFoundError:  # only the web framework is stood in for; every model import stays real
+    class _Stub(types.ModuleType):
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return object
+    for _name in ("fastapi", "fastapi.responses", "fastapi.security", "fastapi.middleware", "fastapi.middleware.cors",
+                  "fastapi.staticfiles", "starlette", "starlette.datastructures"):
+        sys.modules[_name] = _Stub(_name)
+import sqlalchemy
+sqlalchemy.create_engine = lambda url, *a, **k: types.SimpleNamespace(dispose=lambda: None)
+from pathlib import Path
+from app.rag.evaluation import rag_runner as rr
+args = rr.RunnerArgs(repo_root=Path("."), expectations_path="e", expectations_sha256="a" * 64, corpus_state="v4",
+                     dev_path=Path("d"), corpus_dir=Path("c"), evidence_dir=Path("ev"), backup_path=Path("b"),
+                     owner_id=3, run_id="run-1")
+rr.real_deps().open_scratch(args, types.SimpleNamespace(), types.SimpleNamespace()).close()
+from sqlalchemy.orm import configure_mappers
+configure_mappers()
+print("MAPPERS_OK")
+"""
+
+
+def test_the_scratch_initialisation_registers_every_model_the_orm_relationships_name():
+    """The runner is a standalone process: nothing like ``app.main`` imports the models for it. ``Message`` names
+    ``Conversation`` in a relationship, so without that model registered the first ORM statement
+    (``register_request``) fails with ``InvalidRequestError`` while the mappers configure. A fresh interpreter is
+    needed because the models already imported by other tests would hide the gap. No database is contacted
+    (``create_engine`` is replaced) and no provider or embedder is created."""
+    import os
+    import subprocess
+    import sys
+
+    env = {"DATABASE_URL": "postgresql://u:p@localhost/x", "SECRET_KEY": "k" * 40, "CHAT_DAILY_TOKEN_LIMIT": "10000000",
+           "PYTHONDONTWRITEBYTECODE": "1", "PATH": os.environ.get("PATH", "")}
+    for name in ("SYSTEMROOT", "TEMP", "TMP"):  # a Windows interpreter needs these to start
+        if name in os.environ:
+            env[name] = os.environ[name]
+    done = subprocess.run([sys.executable, "-c", _MAPPER_SCRIPT], capture_output=True, text=True, env=env,
+                          cwd=str(Path(__file__).resolve().parents[1]), check=False)
+    assert done.returncode == 0 and "MAPPERS_OK" in done.stdout, (done.returncode, done.stderr[-400:])
