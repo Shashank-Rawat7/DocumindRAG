@@ -1,0 +1,1545 @@
+{
+ "schema": "c11-abstain-patterns-1",
+ "classifier_version": "c11-abstain-1.1.0",
+ "normalization_version": "norm-v1",
+ "review_status": "reviewed_approved",
+ "constants": {
+  "partial_tail_tokens": 3,
+  "double_negation_max_gap": 2,
+  "devanagari_share_high": 0.9,
+  "devanagari_share_low": 0.1,
+  "mask_token": "xxmaskxx"
+ },
+ "lexicons": {
+  "SRC_EN": [
+   "source",
+   "sources",
+   "document",
+   "documents",
+   "doc",
+   "docs",
+   "excerpt",
+   "excerpts",
+   "passage",
+   "passages",
+   "snippet",
+   "snippets",
+   {
+    "prefixes": [
+     "provided",
+     "given",
+     "supplied"
+    ],
+    "words": [
+     "text",
+     "context",
+     "documentation",
+     "material",
+     "information",
+     "content"
+    ]
+   }
+  ],
+  "NEG_AUX": [
+   "do not",
+   "does not",
+   "did not",
+   "don't",
+   "doesn't",
+   "didn't",
+   "cannot",
+   "can't",
+   "could not",
+   "couldn't",
+   "never",
+   "fail to",
+   "fails to",
+   "failed to"
+  ],
+  "BE_NOT": [
+   "is not",
+   "are not",
+   "was not",
+   "were not",
+   "isn't",
+   "aren't",
+   "wasn't",
+   "weren't"
+  ],
+  "NEG_HAVE": [
+   "do not have",
+   "does not have",
+   "don't have",
+   "doesn't have",
+   "have no",
+   "has no",
+   "lack",
+   "lacks"
+  ],
+  "CNT_VERB": [
+   "contain",
+   "contains",
+   "include",
+   "includes",
+   "mention",
+   "mentions",
+   "state",
+   "states",
+   "specify",
+   "specifies",
+   "say",
+   "says",
+   "provide",
+   "provides",
+   "cover",
+   "covers",
+   "address",
+   "addresses",
+   "discuss",
+   "discusses",
+   "describe",
+   "describes",
+   "explain",
+   "explains",
+   "answer",
+   "answers",
+   "list",
+   "lists",
+   "offer",
+   "offers",
+   "indicate",
+   "indicates"
+  ],
+  "CNT_NOUN": [
+   "information",
+   "info",
+   "answer",
+   "answers",
+   "mention",
+   "mentions",
+   "reference",
+   "references",
+   "detail",
+   "details",
+   "data",
+   "evidence",
+   "content",
+   "explanation",
+   "description",
+   "guidance"
+  ],
+  "BLOCK_NOUN_GAP_EN": [
+   "the",
+   "a",
+   "an",
+   "this",
+   "that",
+   "these",
+   "those",
+   "is",
+   "are",
+   "was",
+   "were",
+   "be",
+   "been",
+   "am",
+   "for",
+   "to",
+   "of",
+   "with",
+   "by",
+   "on",
+   "at",
+   "you",
+   "your",
+   "yours",
+   "i",
+   "me",
+   "my",
+   "we",
+   "us",
+   "our",
+   "it",
+   "its",
+   "they",
+   "them",
+   "their",
+   "he",
+   "she",
+   "his",
+   "her",
+   "what",
+   "which",
+   "who",
+   "whom",
+   "whose",
+   "because",
+   "if",
+   "when",
+   "whenever",
+   "while",
+   "how",
+   "why",
+   "where",
+   "there",
+   "here",
+   "can",
+   "could",
+   "will",
+   "would",
+   "should",
+   "shall",
+   "may",
+   "might",
+   "must",
+   "need",
+   "needs",
+   "needed",
+   "require",
+   "requires",
+   "required",
+   "have",
+   "has",
+   "had",
+   "do",
+   "does",
+   "did",
+   "not",
+   "but",
+   "so",
+   "then",
+   "than",
+   "also",
+   "just",
+   "only",
+   "problem",
+   "problems",
+   "question",
+   "questions",
+   "issue",
+   "issues",
+   "worry",
+   "worries",
+   "doubt",
+   "doubts",
+   "concern",
+   "concerns",
+   "matter",
+   "trouble",
+   "reason",
+   "way",
+   "thing",
+   "things",
+   "time",
+   "idea",
+   "harm",
+   "difference",
+   "change",
+   "changes",
+   "error",
+   "errors",
+   "mistake",
+   "mistakes"
+  ],
+  "BLOCK_NOUN_GAP_NO_EN": [
+   "the",
+   "a",
+   "an",
+   "this",
+   "that",
+   "these",
+   "those",
+   "is",
+   "are",
+   "was",
+   "were",
+   "be",
+   "been",
+   "am",
+   "for",
+   "to",
+   "of",
+   "with",
+   "by",
+   "on",
+   "at",
+   "you",
+   "your",
+   "yours",
+   "i",
+   "me",
+   "my",
+   "we",
+   "us",
+   "our",
+   "it",
+   "its",
+   "they",
+   "them",
+   "their",
+   "he",
+   "she",
+   "his",
+   "her",
+   "what",
+   "which",
+   "who",
+   "whom",
+   "whose",
+   "because",
+   "if",
+   "when",
+   "whenever",
+   "while",
+   "how",
+   "why",
+   "where",
+   "there",
+   "here",
+   "can",
+   "could",
+   "will",
+   "would",
+   "should",
+   "shall",
+   "may",
+   "might",
+   "must",
+   "need",
+   "needs",
+   "needed",
+   "require",
+   "requires",
+   "required",
+   "have",
+   "has",
+   "had",
+   "do",
+   "does",
+   "did",
+   "not",
+   "but",
+   "so",
+   "then",
+   "than",
+   "also",
+   "just",
+   "only",
+   "problem",
+   "problems",
+   "question",
+   "questions",
+   "issue",
+   "issues",
+   "worry",
+   "worries",
+   "doubt",
+   "doubts",
+   "concern",
+   "concerns",
+   "matter",
+   "trouble",
+   "reason",
+   "way",
+   "thing",
+   "things",
+   "time",
+   "idea",
+   "harm",
+   "difference",
+   "change",
+   "changes",
+   "error",
+   "errors",
+   "mistake",
+   "mistakes",
+   "any"
+  ],
+  "NO_EXIST": [
+   "no",
+   "not any",
+   "nothing",
+   "none",
+   "neither"
+  ],
+  "PASSIVE_VERB": [
+   "mentioned",
+   "stated",
+   "specified",
+   "covered",
+   "addressed",
+   "discussed",
+   "described",
+   "explained",
+   "provided",
+   "found",
+   "included",
+   "listed",
+   "given",
+   "available",
+   "present",
+   "documented"
+  ],
+  "FIND_VERB": [
+   "find",
+   "locate",
+   "determine",
+   "identify",
+   "answer",
+   "verify",
+   "confirm",
+   "see",
+   "tell"
+  ],
+  "INABILITY_PRON": [
+   {
+    "prefixes": [
+     "i",
+     "we"
+    ],
+    "words": [
+     "could not",
+     "couldn't",
+     "cannot",
+     "can't",
+     "did not",
+     "didn't",
+     "do not",
+     "don't"
+    ]
+   },
+   "i am unable to",
+   "i'm unable to",
+   "i was unable to",
+   "i am not able to",
+   "i'm not able to",
+   "we are unable to",
+   "we're unable to",
+   "we were unable to",
+   "we are not able to",
+   "we're not able to"
+  ],
+  "PREP": [
+   "in",
+   "within",
+   "from",
+   "among",
+   "across",
+   "using",
+   "based on"
+  ],
+  "ADV_MANNER": [
+   "any",
+   "even",
+   "actually",
+   "really",
+   "ever",
+   "explicitly",
+   "directly",
+   "specifically",
+   "clearly",
+   "expressly",
+   "in detail"
+  ],
+  "ADV_PARTIAL": [
+   "partially",
+   "partly",
+   "in part",
+   "incompletely",
+   "fully",
+   "completely",
+   "entirely",
+   "in full",
+   "adequately"
+  ],
+  "ADV": [
+   "@ADV_MANNER",
+   "@ADV_PARTIAL"
+  ],
+  "DONT_KNOW_EN": [
+   "i don't know",
+   "i do not know",
+   "i'm not sure",
+   "i am not sure",
+   "i'm unsure",
+   "i am unsure",
+   "i have no idea",
+   "i can't say",
+   "i cannot say"
+  ],
+  "LIMITED_EN": [
+   "limited",
+   "insufficient",
+   "little",
+   "incomplete"
+  ],
+  "UNCLEAR_EN": [
+   "unclear",
+   "not clear"
+  ],
+  "PARTIAL_ADV_EN": [
+   "insufficiently",
+   "inadequately",
+   "incompletely",
+   "partially",
+   "partly"
+  ],
+  "SRC_HI": [
+   "@SRC_EN",
+   "स्रोत",
+   "स्रोतों",
+   "स्त्रोत",
+   "स्त्रोतों",
+   "सोर्स",
+   "सोर्सेज",
+   "दस्तावेज़",
+   "दस्तावेज",
+   "दस्तावेज़ों",
+   "दस्तावेजों",
+   "डॉक्यूमेंट",
+   "डॉक्यूमेंट्स",
+   "पाठ",
+   "पाठों",
+   "अंश",
+   "अंशों",
+   {
+    "prefixes": [
+     "दिए गए",
+     "दिये गए",
+     "दी गई",
+     "दी गयी",
+     "दिया गया",
+     "प्रदान किए गए",
+     "प्रदान की गई"
+    ],
+    "words": [
+     "संदर्भ",
+     "संदर्भों",
+     "टेक्स्ट",
+     "कॉन्टेक्स्ट",
+     "सामग्री",
+     "जानकारी"
+    ]
+   }
+  ],
+  "POSTP_HI": [
+   "में",
+   "मे",
+   "से",
+   "के आधार पर",
+   "के अनुसार"
+  ],
+  "POSTP_FIND_HI": [
+   "में",
+   "मे",
+   "से",
+   "के आधार पर"
+  ],
+  "CNT_HI": [
+   "@CNT_NOUN",
+   "जानकारी",
+   "उत्तर",
+   "जवाब",
+   "उल्लेख",
+   "ज़िक्र",
+   "जिक्र",
+   "विवरण",
+   "ब्योरा",
+   "सूचना",
+   "प्रमाण",
+   "सबूत",
+   "चर्चा",
+   "स्पष्टीकरण",
+   "व्याख्या",
+   "डेटा"
+  ],
+  "NEG_HI": [
+   "नहीं",
+   "नही",
+   "अनुपलब्ध"
+  ],
+  "FIND_HI": [
+   "मिला",
+   "मिली",
+   "मिले",
+   "मिलता",
+   "मिलती",
+   "मिलते",
+   "ढूंढा",
+   "ढूंढी",
+   "खोजा",
+   "पाया",
+   "पाई",
+   "पाए",
+   "निर्धारित",
+   "पुष्टि",
+   "सत्यापित",
+   "ढूंढ सका",
+   "ढूंढ सकी",
+   "ढूंढ सके",
+   "खोज सका",
+   "खोज सकी",
+   "खोज सके",
+   "पा सका",
+   "पा सकी",
+   "पा सके"
+  ],
+  "PARTIAL_HI": [
+   "आंशिक",
+   "आंशिक रूप से",
+   "पूरी तरह",
+   "पूर्ण रूप से",
+   "पूरी",
+   "पूरा",
+   "अधूरा",
+   "अधूरी",
+   "पर्याप्त रूप से"
+  ],
+  "LIMITED_HI": [
+   "सीमित",
+   "अपर्याप्त",
+   "अधूरी",
+   "अधूरा"
+  ],
+  "UNCLEAR_HI": [
+   "स्पष्ट नहीं",
+   "अस्पष्ट"
+  ],
+  "DONT_KNOW_HI": [
+   "मुझे नहीं पता",
+   "मुझे पता नहीं",
+   "मैं नहीं जानता",
+   "मैं नहीं जानती",
+   "पता नहीं"
+  ],
+  "SRC_RO": [
+   "@SRC_EN",
+   "dastavez",
+   "dastaavez",
+   "dastavej",
+   "dastavezon",
+   "dastavejon",
+   "srot",
+   "srotom",
+   "strot",
+   "strotom",
+   {
+    "prefixes": [
+     "diye gaye",
+     "diya gaya",
+     "di gayi"
+    ],
+    "words": [
+     "sandarbh",
+     "text",
+     "context"
+    ]
+   }
+  ],
+  "POSTP_RO": [
+   "mein",
+   "me",
+   "se"
+  ],
+  "CNT_RO": [
+   "@CNT_NOUN",
+   "jawab",
+   "jawaab",
+   "javab",
+   "uttar",
+   "jankari",
+   "jaankari",
+   "janakari",
+   "zikr",
+   "jikr",
+   "ullekh",
+   "vivaran",
+   "soochna",
+   "suchna"
+  ],
+  "NEG_RO": [
+   "nahi",
+   "nahin",
+   "nhi",
+   "nahii"
+  ],
+  "FIND_RO": [
+   "mila",
+   "mili",
+   "mile",
+   "milta",
+   "milti",
+   "milte",
+   "paya",
+   "payi",
+   "paaya",
+   "paayi",
+   "dhundh saka",
+   "dhundh saki",
+   "dhundh sake",
+   "dhoondh saka",
+   "dhoondh saki",
+   "dhoondh sake",
+   "dhund saka",
+   "dhund saki",
+   "dhund sake",
+   "khoj saka",
+   "khoj saki",
+   "khoj sake",
+   "bata saka",
+   "bata saki",
+   "bata sake",
+   "dhundha",
+   "dhundhi",
+   "dhoondha",
+   "dhoondhi"
+  ],
+  "PARTIAL_RO": [
+   "aanshik",
+   "anshik",
+   "poori tarah",
+   "puri tarah",
+   "poori",
+   "poora",
+   "adhura",
+   "adhuri"
+  ],
+  "LIMITED_RO": [
+   "seemit",
+   "simit",
+   "apurn",
+   "adhura",
+   "adhuri"
+  ],
+  "UNCLEAR_RO": [
+   "spasht nahi",
+   "aspasht"
+  ],
+  "DONT_KNOW_RO": [
+   "mujhe nahi pata",
+   "mujhe pata nahi",
+   "pata nahi"
+  ]
+ },
+ "double_negation_prefixes": {
+  "english": [
+   "not true that",
+   "not the case that",
+   "false that",
+   "untrue that",
+   "incorrect to say that",
+   "wrong to say that"
+  ],
+  "hindi": [
+   "यह सच नहीं है कि",
+   "यह सही नहीं है कि",
+   "ऐसा नहीं है कि",
+   "यह कहना गलत है कि",
+   "नहीं कहा जा सकता कि"
+  ],
+  "romanized": [
+   "yeh sach nahi hai ki",
+   "yah sach nahi hai ki",
+   "yeh sahi nahi hai ki",
+   "aisa nahi hai ki",
+   "yeh kehna galat hai ki"
+  ]
+ },
+ "double_negation_interrupters": [
+  "as",
+  "stated",
+  "noted",
+  "mentioned",
+  "said",
+  "above",
+  "earlier",
+  "previously",
+  "before",
+  "however",
+  "in",
+  "this",
+  "case",
+  "of",
+  "course",
+  "simply",
+  "strictly",
+  "speaking",
+  "some",
+  "do",
+  "many",
+  "often",
+  "here",
+  "really",
+  "actually",
+  "also",
+  "already",
+  "claimed",
+  "claim",
+  "claims",
+  "people",
+  "others",
+  "we",
+  "have",
+  "you"
+ ],
+ "patterns": [
+  {
+   "id": "SEN-01",
+   "kind": "strong",
+   "family": "english",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "SRC_EN",
+      0,
+      0
+     ],
+     [
+      "NEG_AUX",
+      0,
+      2
+     ],
+     [
+      "CNT_VERB",
+      0,
+      2,
+      "ADV"
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SEN-02",
+   "kind": "strong",
+   "family": "english",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "SRC_EN",
+      0,
+      0
+     ],
+     [
+      "NEG_HAVE",
+      0,
+      2
+     ],
+     [
+      "CNT_NOUN",
+      0,
+      3,
+      null,
+      "BLOCK_NOUN_GAP_EN"
+     ]
+    ],
+    [
+     [
+      "NO_EXIST",
+      0,
+      0
+     ],
+     [
+      "CNT_NOUN",
+      0,
+      3,
+      null,
+      "BLOCK_NOUN_GAP_NO_EN"
+     ],
+     [
+      "PREP",
+      0,
+      8
+     ],
+     [
+      "SRC_EN",
+      0,
+      2
+     ]
+    ],
+    [
+     [
+      "PREP",
+      0,
+      0
+     ],
+     [
+      "SRC_EN",
+      0,
+      2
+     ],
+     [
+      "NO_EXIST",
+      0,
+      6
+     ],
+     [
+      "CNT_NOUN",
+      0,
+      3,
+      null,
+      "BLOCK_NOUN_GAP_NO_EN"
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SEN-03",
+   "kind": "strong",
+   "family": "english",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "BE_NOT",
+      0,
+      0
+     ],
+     [
+      "PASSIVE_VERB",
+      0,
+      1,
+      "ADV"
+     ],
+     [
+      "PREP",
+      0,
+      4
+     ],
+     [
+      "SRC_EN",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SEN-04",
+   "kind": "strong",
+   "family": "english",
+   "pair_group": 4,
+   "variants": [
+    [
+     [
+      "INABILITY_PRON",
+      0,
+      0
+     ],
+     [
+      "FIND_VERB",
+      0,
+      1
+     ],
+     [
+      "PREP",
+      0,
+      8
+     ],
+     [
+      "SRC_EN",
+      0,
+      2
+     ]
+    ],
+    [
+     [
+      "PREP",
+      0,
+      0
+     ],
+     [
+      "SRC_EN",
+      0,
+      2
+     ],
+     [
+      "INABILITY_PRON",
+      0,
+      6
+     ],
+     [
+      "FIND_VERB",
+      0,
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SHI-01",
+   "kind": "strong",
+   "family": "hindi",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "SRC_HI",
+      0,
+      0
+     ],
+     [
+      "POSTP_HI",
+      0,
+      0
+     ],
+     [
+      "CNT_HI",
+      0,
+      8
+     ],
+     [
+      "NEG_HI",
+      0,
+      3
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SHI-02",
+   "kind": "strong",
+   "family": "hindi",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "CNT_HI",
+      0,
+      0
+     ],
+     [
+      "SRC_HI",
+      0,
+      6
+     ],
+     [
+      "POSTP_HI",
+      0,
+      0
+     ],
+     [
+      "NEG_HI",
+      0,
+      3
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SHI-03",
+   "kind": "strong",
+   "family": "hindi",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "SRC_HI",
+      0,
+      0
+     ],
+     [
+      "POSTP_FIND_HI",
+      0,
+      0
+     ],
+     [
+      "NEG_HI",
+      0,
+      8
+     ],
+     [
+      "FIND_HI",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SHI-04",
+   "kind": "strong",
+   "family": "hindi",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "NEG_HI",
+      0,
+      0
+     ],
+     [
+      "FIND_HI",
+      0,
+      2
+     ],
+     [
+      "SRC_HI",
+      0,
+      6
+     ],
+     [
+      "POSTP_FIND_HI",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SRO-01",
+   "kind": "strong",
+   "family": "romanized",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "SRC_RO",
+      0,
+      0
+     ],
+     [
+      "POSTP_RO",
+      0,
+      0
+     ],
+     [
+      "CNT_RO",
+      0,
+      8
+     ],
+     [
+      "NEG_RO",
+      0,
+      3
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SRO-02",
+   "kind": "strong",
+   "family": "romanized",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "CNT_RO",
+      0,
+      0
+     ],
+     [
+      "SRC_RO",
+      0,
+      6
+     ],
+     [
+      "POSTP_RO",
+      0,
+      0
+     ],
+     [
+      "NEG_RO",
+      0,
+      3
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SRO-03",
+   "kind": "strong",
+   "family": "romanized",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "SRC_RO",
+      0,
+      0
+     ],
+     [
+      "POSTP_RO",
+      0,
+      0
+     ],
+     [
+      "NEG_RO",
+      0,
+      8
+     ],
+     [
+      "FIND_RO",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "SRO-04",
+   "kind": "strong",
+   "family": "romanized",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "NEG_RO",
+      0,
+      0
+     ],
+     [
+      "FIND_RO",
+      0,
+      2
+     ],
+     [
+      "SRC_RO",
+      0,
+      6
+     ],
+     [
+      "POSTP_RO",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WEN-01",
+   "kind": "weak",
+   "family": "english",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "DONT_KNOW_EN",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WEN-02",
+   "kind": "weak",
+   "family": "english",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "NO_EXIST",
+      0,
+      0
+     ],
+     [
+      "CNT_NOUN",
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      "BE_NOT",
+      0,
+      0
+     ],
+     [
+      "PASSIVE_VERB",
+      0,
+      1,
+      "ADV"
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WEN-03",
+   "kind": "weak",
+   "family": "english",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "INABILITY_PRON",
+      0,
+      0
+     ],
+     [
+      "FIND_VERB",
+      0,
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WEN-04",
+   "kind": "weak",
+   "family": "english",
+   "pair_group": 4,
+   "variants": [
+    [
+     [
+      "LIMITED_EN",
+      0,
+      0
+     ],
+     [
+      "CNT_NOUN",
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      "UNCLEAR_EN",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WEN-05",
+   "kind": "weak",
+   "family": "english",
+   "pair_group": 5,
+   "variants": [
+    [
+     [
+      "SRC_EN",
+      0,
+      0
+     ],
+     [
+      "PARTIAL_ADV_EN",
+      0,
+      0
+     ],
+     [
+      "CNT_VERB",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WHI-01",
+   "kind": "weak",
+   "family": "hindi",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "DONT_KNOW_HI",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WHI-02",
+   "kind": "weak",
+   "family": "hindi",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "CNT_HI",
+      0,
+      0
+     ],
+     [
+      "NEG_HI",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WHI-03",
+   "kind": "weak",
+   "family": "hindi",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "NEG_HI",
+      0,
+      0
+     ],
+     [
+      "FIND_HI",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WHI-04",
+   "kind": "weak",
+   "family": "hindi",
+   "pair_group": 4,
+   "variants": [
+    [
+     [
+      "LIMITED_HI",
+      0,
+      0
+     ],
+     [
+      "CNT_HI",
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      "UNCLEAR_HI",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WHI-05",
+   "kind": "weak",
+   "family": "hindi",
+   "pair_group": 5,
+   "variants": [
+    [
+     [
+      "SRC_HI",
+      0,
+      0
+     ],
+     [
+      "PARTIAL_HI",
+      0,
+      3
+     ],
+     [
+      "CNT_HI",
+      0,
+      3
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WRO-01",
+   "kind": "weak",
+   "family": "romanized",
+   "pair_group": 1,
+   "variants": [
+    [
+     [
+      "DONT_KNOW_RO",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WRO-02",
+   "kind": "weak",
+   "family": "romanized",
+   "pair_group": 2,
+   "variants": [
+    [
+     [
+      "CNT_RO",
+      0,
+      0
+     ],
+     [
+      "NEG_RO",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WRO-03",
+   "kind": "weak",
+   "family": "romanized",
+   "pair_group": 3,
+   "variants": [
+    [
+     [
+      "NEG_RO",
+      0,
+      0
+     ],
+     [
+      "FIND_RO",
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WRO-04",
+   "kind": "weak",
+   "family": "romanized",
+   "pair_group": 4,
+   "variants": [
+    [
+     [
+      "LIMITED_RO",
+      0,
+      0
+     ],
+     [
+      "CNT_RO",
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      "UNCLEAR_RO",
+      0,
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "WRO-05",
+   "kind": "weak",
+   "family": "romanized",
+   "pair_group": 5,
+   "variants": [
+    [
+     [
+      "SRC_RO",
+      0,
+      0
+     ],
+     [
+      "PARTIAL_RO",
+      0,
+      3
+     ],
+     [
+      "CNT_RO",
+      0,
+      3
+     ]
+    ]
+   ]
+  }
+ ]
+}

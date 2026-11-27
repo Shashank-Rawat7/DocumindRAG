@@ -40,6 +40,7 @@ UNANSWERABLE_COUNT = 10
 BOOTSTRAP_RESAMPLES = 10_000
 CONFIDENCE_LEVEL = 0.95
 SCRATCH_FORBIDDEN_DB = "documind_db"
+WITHHELD_FILES_NOT_PERFORMED = "not_performed"
 ALLOWED_DATASET_FILES = frozenset({"dev.jsonl", "dataset.json", "freeze_record.json", "manifest.json"})
 
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -81,6 +82,7 @@ class ResultKind(str, Enum):
 class RefusalReason(str, Enum):
     RUN_CAP = "run_cap"
     QUESTION_LIMIT = "question_limit"
+    RUN_BUDGET = "run_budget"  # the run token budget could not accommodate the call's reservation
 
 
 class CaptureStatus(str, Enum):
@@ -144,7 +146,6 @@ class ReasonCode(str, Enum):
     REFUSED_INVOCATION = "refused_invocation"
     JOURNAL_DB_MISMATCH = "journal_db_mismatch"
     UNCOMMITTED_RUNTIME_CODE = "uncommitted_runtime_code"
-    WITHHELD_FILE_VIOLATION = "withheld_file_violation"
     LEDGER_MISMATCH = "ledger_mismatch"
     ANOMALY = "anomaly"
     UNVERIFIED_CONTEXT = "unverified_context"
@@ -286,6 +287,70 @@ class ModuleHash:
         _need(bool(self.module) and _is_hex(self.sha256), "MODULE_HASH_INVALID", "ModuleHash")
 
 
+# The code that produces a C11 run's records and report: the import closure of ``rag_driver``, ``rag_baseline``,
+# ``rag_run_prep`` and ``rag_abstention`` (the classifier is injected into the driver, so it is not in the driver's
+# own closure).
+# ``tests/test_evaluation_rag_abstention_integration.py`` fails if this list goes stale. Listed names are modules;
+# the pattern table is a data file and is listed apart.
+C11_RUNTIME_MODULES = (
+    "app.core.chat_config",
+    "app.core.config",
+    "app.core.database",
+    "app.models",
+    "app.models.chat_request",
+    "app.models.chat_request_attempt",
+    "app.models.chunk",
+    "app.models.document",
+    "app.models.message",
+    "app.models.message_citation",
+    "app.models.user",
+    "app.rag",
+    "app.rag.chat_attempt_lifecycle",
+    "app.rag.chat_attempt_start",
+    "app.rag.chat_citations",
+    "app.rag.chat_error_codes",
+    "app.rag.chat_idempotency",
+    "app.rag.chat_pipeline",
+    "app.rag.chat_prompt",
+    "app.rag.chat_provider",
+    "app.rag.chat_quota_usage",
+    "app.rag.chat_request_finalization",
+    "app.rag.chat_request_registration",
+    "app.rag.chunking",
+    "app.rag.embedder",
+    "app.rag.evaluation",
+    "app.rag.evaluation.aggregation",
+    "app.rag.evaluation.intervals",
+    "app.rag.evaluation.metrics",
+    "app.rag.evaluation.passages",
+    "app.rag.evaluation.rag_abstention",
+    "app.rag.evaluation.rag_baseline",
+    "app.rag.evaluation.rag_capture",
+    "app.rag.evaluation.rag_driver",
+    "app.rag.evaluation.rag_metrics",
+    "app.rag.evaluation.rag_report",
+    "app.rag.evaluation.rag_run_controls",
+    "app.rag.evaluation.rag_run_prep",
+    "app.rag.evaluation.schema",
+    "app.rag.evaluation.statistics",
+    "app.rag.evaluation.structure",
+    "app.rag.indexing",
+    "app.rag.indexing_service",
+    "app.rag.pdf_pages",
+    "app.rag.retrieval",
+    "app.rag.text_boundaries",
+    "app.rag.token_offsets",
+)
+# Data files that change a run's behaviour. Hashed like the modules (CRLF/CR normalised to LF); the ``ModuleHash``
+# name is the repo-relative path. ``RagRunIdentity.pattern_table_sha256`` additionally records the canonical hash.
+C11_RUNTIME_ARTIFACTS = ("app/rag/evaluation/rag_abstention_patterns.json",)
+# The preflight's own implementation, the runner that orchestrates it and the dataset gate it relies on. They are not run code, so they are NOT part of
+# the code identity (their import closure would add the dataset and labelling modules to it); they are bound separately:
+# the preflight records one digest over them and the execution gate recomputes it before the first provider call.
+C11_GATE_FILES = ("app/rag/evaluation/freeze_binding.py", "app/rag/evaluation/rag_preflight.py",
+                  "app/rag/evaluation/rag_runner.py", "app/rag/evaluation/runner_inputs.py")
+
+
 def combine_module_hashes(hashes: tuple[ModuleHash, ...]) -> str:
     """Same combination as ``report.combine_identity``: sorted ``module<TAB>digest<LF>`` lines, SHA-256."""
     text = "".join(f"{h.module}\t{h.sha256}\n" for h in sorted(hashes, key=lambda h: h.module))
@@ -316,7 +381,7 @@ class RagRunIdentity:
     tracked_tree_clean: bool
     index_clean: bool
     untracked_runtime_files: tuple[str, ...]
-    withheld_files_tracked_or_staged: tuple[str, ...]
+    withheld_files_check: str  # never a claim of verification: the only value today is WITHHELD_FILES_NOT_PERFORMED
     runtime_module_hashes: tuple[ModuleHash, ...]
     code_identity_sha256: str
     python_version: str
@@ -377,6 +442,8 @@ class RagRunIdentity:
               "CODE_IDENTITY_MISMATCH", "identity.code_identity_sha256")
         _need(bool(self.python_version) and bool(self.scratch_database_name)
               and self.scratch_database_name != SCRATCH_FORBIDDEN_DB, "SCRATCH_DB_INVALID", "identity")
+        _need(self.withheld_files_check == WITHHELD_FILES_NOT_PERFORMED, "WITHHELD_CHECK_INVALID",
+              "identity.withheld_files_check")
         _need(self.top_k == TOP_K, "TOP_K_INVALID", "identity.top_k")
         _need(self.prompt_token_budget > 0 and self.max_completion_tokens > 0 and self.lease_seconds > 0
               and self.provider_timeout_seconds > 0 and self.daily_token_limit > 0, "SETTING_INVALID", "identity")
@@ -952,8 +1019,6 @@ def derive_run_status(identity: RagRunIdentity, questions: tuple[QuestionRecord,
         reasons.add(ReasonCode.CITATION_VIOLATION)
     if (not identity.tracked_tree_clean or not identity.index_clean or identity.untracked_runtime_files):
         reasons.add(ReasonCode.UNCOMMITTED_RUNTIME_CODE)
-    if identity.withheld_files_tracked_or_staged:
-        reasons.add(ReasonCode.WITHHELD_FILE_VIOLATION)
     if identity.corpus_fingerprint_before != identity.corpus_fingerprint_after:
         reasons.add(ReasonCode.CORPUS_CHANGED)
     if not integrity.duplicate_call_audit_passed:

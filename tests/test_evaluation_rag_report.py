@@ -44,7 +44,7 @@ def identity(**over):
         "canonical_manifest_hash": h("7"), "dev_label_binding_hash": h("8"), "split": "dev", "test_split_read": False,
         "dataset_files_read": ("dev.jsonl", "dataset.json", "freeze_record.json", "manifest.json"),
         "question_ids": IDS, "answerable_count": 26, "unanswerable_count": 10, "git_commit": "b" * 40,
-        "tracked_tree_clean": True, "index_clean": True, "untracked_runtime_files": (), "withheld_files_tracked_or_staged": (),
+        "tracked_tree_clean": True, "index_clean": True, "untracked_runtime_files": (), "withheld_files_check": "not_performed",
         "runtime_module_hashes": modules, "code_identity_sha256": r.combine_module_hashes(modules),
         "python_version": "3.10.12", "corpus_fingerprint_before": h("9"), "corpus_fingerprint_after": h("9"),
         "embedder_signature": "intfloat/multilingual-e5-small", "indexed_signature": "e5-small-v1", "backup_id": "bk-1",
@@ -237,6 +237,8 @@ def test_no_pass_fail_fields():
     ({"pacing_seconds": float("nan")}, "FIELD_TYPE"),
     ({"untracked_runtime_files": ["x.py"]}, "FIELD_TYPE"),
     ({"pattern_table_sha256": "xyz"}, "HASH_INVALID"),
+    ({"withheld_files_check": "verified"}, "WITHHELD_CHECK_INVALID"),  # a pass is never claimed for the withheld files
+    ({"withheld_files_check": ()}, "FIELD_TYPE"),
 ])
 def test_identity_refusals(over, code):
     refuses(lambda: identity(**over), code)
@@ -561,7 +563,6 @@ def test_refusal_reasons():
     ({"tracked_tree_clean": False}, r.ReasonCode.UNCOMMITTED_RUNTIME_CODE),
     ({"index_clean": False}, r.ReasonCode.UNCOMMITTED_RUNTIME_CODE),
     ({"untracked_runtime_files": ("app/core/jsonl_recorder.py",)}, r.ReasonCode.UNCOMMITTED_RUNTIME_CODE),
-    ({"withheld_files_tracked_or_staged": ("eval/dataset/test.jsonl",)}, r.ReasonCode.WITHHELD_FILE_VIOLATION),
     ({"corpus_fingerprint_after": h("0")}, r.ReasonCode.CORPUS_CHANGED),
     ({"classifier_version": None}, r.ReasonCode.CLASSIFIER_METADATA_MISSING),
 ])

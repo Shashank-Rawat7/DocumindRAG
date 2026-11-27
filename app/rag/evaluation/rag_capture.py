@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from app.rag import chat_error_codes as codes
 from app.rag.chat_provider import (
@@ -64,6 +64,54 @@ def _canonical(obj: dict[str, Any]) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+@dataclass(frozen=True)
+class PathOps:
+    """The path functions of one platform. ``HOST_PATHS`` is the running platform; a test passes the ``ntpath``
+    functions with a fake ``realpath`` to exercise the Windows rules (links, 8.3 names, ``subst`` drives) offline."""
+
+    isabs: Callable[[str], bool]
+    realpath: Callable[[str], str]
+    abspath: Callable[[str], str]
+    normcase: Callable[[str], str]
+    commonpath: Callable[[list[str]], str]
+
+
+HOST_PATHS = PathOps(lambda text: Path(text).is_absolute(), os.path.realpath, os.path.abspath, os.path.normcase,
+                     os.path.commonpath)
+
+
+def resolved_inside(path: str | Path, root: str | Path, ops: PathOps = HOST_PATHS) -> bool:
+    """``path`` is ``root`` or below it once both are fully resolved (links, junctions, ``..``; case on Windows)."""
+    try:
+        resolved_root = ops.normcase(ops.realpath(str(root)))
+        return ops.commonpath([ops.normcase(ops.realpath(str(path))), resolved_root]) == resolved_root
+    except (ValueError, OSError):
+        return False  # different drives, or a path that cannot be resolved: not provably inside
+
+
+def same_resolved_file(first: str | Path, second: str | Path, ops: PathOps = HOST_PATHS) -> bool:
+    try:
+        return ops.normcase(ops.realpath(str(first))) == ops.normcase(ops.realpath(str(second)))
+    except (ValueError, OSError):
+        return False
+
+
+def clean_absolute(path: object, ops: PathOps = HOST_PATHS) -> Path | None:
+    """``path`` as a ``Path`` if it is absolute and resolving it changes nothing but case: no link, junction, 8.3 short
+    name, ``subst`` or mapped drive, or extended-length prefix anywhere in it (``..`` is collapsed lexically first, as
+    Win32 does). Anything else is ``None``: refused, never repaired, so the caller must supply the canonical path."""
+    if not isinstance(path, (str, Path)):
+        return None
+    text = str(path)
+    try:
+        if not ops.isabs(text):
+            return None
+        same = ops.normcase(ops.realpath(text)) == ops.normcase(ops.abspath(text))
+    except (ValueError, OSError):
+        return None
+    return Path(text) if same else None
+
+
 def ensure_outside_git(path: Path) -> Path:
     """Evidence and raw answers stay out of Git: refuse any directory inside a Git working tree."""
     resolved = Path(path).resolve()
@@ -93,6 +141,7 @@ class InvocationState:
     raised_class: str | None = None
     raw_answer_sha256: str | None = None
     raw_answer_chars: int | None = None
+    reserved_tokens: int | None = None  # the quota reservation of the call (None: the run had no budget gate)
 
 
 @dataclass
@@ -103,6 +152,7 @@ class QuestionState:
     input_sha256: str | None = None
     started: bool = False
     finished: bool = False
+    finished_at_seq: int | None = None  # journal position of question_finished (orders the failure streak)
     interruptions: int = 0  # genuine process-death evidence only (see JournalState.apply)
     errors: int = 0  # ordinary execution failures that escaped the pipeline: NOT interruption evidence
     error_pending: bool = False
@@ -127,7 +177,7 @@ class QuestionState:
 
 
 _RESULT_KINDS = frozenset({"completed", "unusable", "rate_limited", "rejected", "uncertain", "raised"})
-_REFUSAL_REASONS = frozenset({"run_cap", "question_limit"})
+_REFUSAL_REASONS = frozenset({"run_cap", "question_limit", "run_budget"})
 
 
 def _require(condition: bool) -> None:
@@ -211,6 +261,7 @@ class JournalState:
             _require(q.pending is None and type(outcome) is dict and type(outcome.get("pipeline_outcome")) is str
                      and event.get("retry_sleep_ms") == q.retry_sleep_ms)
             q.finished, q.outcome = True, outcome
+            q.finished_at_seq = event["seq"]
         else:
             self._apply_invocation(name, event, q)
 
@@ -233,6 +284,9 @@ class JournalState:
             _require(q.pending == index and inv.kind is None and event.get("call_index") == q.calls_started + 1
                      and q.calls_started < MAX_CALLS_PER_QUESTION
                      and _is_hex64(event.get("system_sha256")) and _is_hex64(event.get("user_sha256")))
+            reserved = event.get("reserved_tokens")
+            _require(reserved is None or (type(reserved) is int and reserved >= 0))
+            inv.reserved_tokens = reserved
             inv.kind, inv.call_index = "call", event["call_index"]
             inv.system_sha256, inv.user_sha256 = event["system_sha256"], event["user_sha256"]
             self.calls_started += 1
@@ -402,12 +456,35 @@ class EvidenceFiles:
 
 # ---------- the provider wrapper ----------
 
+class BudgetGate(Protocol):
+    """The run token budget as the wrapper sees it (implemented by ``rag_run_controls.RunTokenBudget``)."""
+
+    def reserve_for(self, system_message: str, user_message: str) -> int: ...
+
+    def admits(self, state: JournalState, reserved: int) -> bool: ...
+
+    def admits_question(self, state: JournalState, calls_still_possible: int) -> bool: ...
+
+
+class ExecutionGate(Protocol):
+    """Refuses provider execution: ``verify`` returns when the runtime is the one the preflight verified and raises
+    otherwise (``rag_run_prep.PreflightIdentityGate``)."""
+
+    def verify(self) -> None: ...
+
+
+class ExecutionRefused(Exception):
+    """The execution gate refused a provider invocation. Carries no detail: nothing about the cause is exposed."""
+
+
 class CapturingProvider:
-    """Wraps a ``ChatProvider``; enforces the run cap and the per-question limit at every invocation."""
+    """Wraps a ``ChatProvider``; enforces the run cap, the per-question limit and (when given) the run token budget
+    at every invocation."""
 
     def __init__(self, inner: ChatProvider, journal: JournalWriter, evidence: EvidenceFiles, *,
                  call_cap: int = PROVIDER_CALL_CAP, max_calls_per_question: int = MAX_CALLS_PER_QUESTION,
-                 clock: Callable[[], float] = time.perf_counter) -> None:
+                 clock: Callable[[], float] = time.perf_counter, budget_gate: BudgetGate | None = None,
+                 execution_gate: ExecutionGate | None = None) -> None:
         if type(call_cap) is not int or not 1 <= call_cap <= PROVIDER_CALL_CAP:
             raise ValueError(f"call_cap must be an int from 1 to {PROVIDER_CALL_CAP}")
         if type(max_calls_per_question) is not int or not 1 <= max_calls_per_question <= MAX_CALLS_PER_QUESTION:
@@ -418,6 +495,8 @@ class CapturingProvider:
         self._cap = call_cap
         self._per_question = max_calls_per_question
         self._clock = clock
+        self._gate = budget_gate
+        self._execution_gate = execution_gate
         self._question_id: str | None = None
 
     @property
@@ -427,10 +506,20 @@ class CapturingProvider:
     def remaining_capacity(self) -> int:
         return self._cap - self._journal.state.calls_started
 
+    def admission_refusal(self, question_id: str) -> str | None:
+        """Why a question may not start, or None. The provider-call cap ("capacity") is conservative: both of the
+        question's possible calls must still fit. The token budget ("budget") needs only the first call to fit; a retry
+        is never reserved in advance and is checked by the call-level gate immediately before it is made."""
+        state = self._journal.state
+        still_possible = self._per_question - state.question(question_id).calls_started
+        if self.remaining_capacity() < still_possible:
+            return "capacity"
+        if self._gate is not None and not self._gate.admits_question(state, still_possible):
+            return "budget"
+        return None
+
     def can_admit_question(self, question_id: str) -> bool:
-        """Conservative reservation: a question starts only if both of its possible calls still fit."""
-        used = self._journal.state.question(question_id).calls_started
-        return self.remaining_capacity() >= self._per_question - used
+        return self.admission_refusal(question_id) is None
 
     def begin_question(self, question_id: str) -> None:
         if self._question_id is not None:
@@ -441,17 +530,27 @@ class CapturingProvider:
         self._question_id = None
 
     def generate(self, system_message: str, user_message: str) -> ProviderResult:
+        # First thing, before anything is journaled or any provider is reached: every path that invokes the provider
+        # (a fresh run, a resumed journal, any driver) passes through here, so the gate cannot be bypassed.
+        if self._execution_gate is not None:
+            try:
+                self._execution_gate.verify()
+            except Exception:
+                raise ExecutionRefused("provider execution refused: the runtime identity is not verified") from None
         question_id = self._question_id
         if question_id is None:
             raise EvidenceError("the provider was invoked outside a question")
         state = self._journal.state
         q = state.question(question_id)
         index = len(q.invocations) + 1
+        reserved = None if self._gate is None else self._gate.reserve_for(system_message, user_message)
         self._journal.append("invocation", question_id=question_id, invocation_index=index)
         if state.calls_started >= self._cap:
             reason = "run_cap"
         elif q.calls_started >= self._per_question:
             reason = "question_limit"
+        elif self._gate is not None and not self._gate.admits(state, reserved):
+            reason = "run_budget"
         else:
             reason = None
         if reason is not None:
@@ -460,7 +559,7 @@ class CapturingProvider:
         call_index = q.calls_started + 1
         self._journal.append("call_started", question_id=question_id, invocation_index=index,
                              call_index=call_index, system_sha256=sha256_text(system_message),
-                             user_sha256=sha256_text(user_message))
+                             user_sha256=sha256_text(user_message), reserved_tokens=reserved)
         self._evidence.write_prompt(question_id, index, system_message, user_message)  # before the call
         started = self._clock()
         try:

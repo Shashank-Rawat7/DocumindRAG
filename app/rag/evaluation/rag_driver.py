@@ -17,13 +17,15 @@ A question whose three sources cannot be reconciled is NOT turned into a record:
 SystemExit, GeneratorExit) or a ``question_resumed`` marker that did not follow an ordinary ``question_error``. The driver has no way to set it to make validation pass.
 
 The abstention proxy is not frozen, so the driver contains no matching logic: the caller supplies ``annotate``
-(published answer, section -> ``AbstentionAnnotation``). C11.3 provides the real one.
+(published answer, persisted citation count -> an annotation with the ``AbstentionAnnotation`` fields). The real
+one is ``rag_abstention.annotate``. The hook receives nothing else: not the question, the gold label or the section.
 
 Offline only: the scratch database must not be ``documind_db``, and no Groq client is created here.
 """
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +52,7 @@ from app.rag.evaluation.rag_capture import (
     PROVIDER_CALL_CAP,
     CapturingProvider,
     EvidenceFiles,
+    ExecutionGate,
     JournalWriter,
     QuestionState,
     sha256_text,
@@ -75,6 +78,15 @@ from app.rag.evaluation.rag_report import (
     derive_ledger_status,
     derive_outcome_category,
 )
+from app.rag.evaluation.rag_run_controls import (
+    STOP_CIRCUIT_BREAKER,
+    STOP_IDENTITY,
+    RunTokenBudget,
+    breaker_tripped,
+    compute_budget_state,
+    consecutive_final_failures,
+)
+from app.rag.evaluation.rag_run_controls import early_stop as stop_is_early
 from app.rag.evaluation.schema import EvaluationDataError
 from app.rag.retrieval import retrieve_chunks
 
@@ -109,7 +121,7 @@ class AbstentionAnnotation:
     script_profile: ScriptProfile
 
 
-Annotator = Callable[[str, Section], AbstentionAnnotation]
+Annotator = Callable[[str, int], AbstentionAnnotation]  # (published answer, number of persisted citations)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +130,18 @@ class DriverRunResult:
     questions: tuple[QuestionRecord, ...]
     unreconciled: dict[str, str] = field(default_factory=dict)  # question_id -> reconciliation code
     not_run: tuple[str, ...] = ()
-    stop_reason: str = "completed"  # completed | capacity | operator_stop | harness_anomaly | unreconciled
+    # completed | capacity | budget | circuit_breaker | identity_unverified | operator_stop | harness_anomaly
+    # | unreconciled
+    stop_reason: str = "completed"
     calls_started: int = 0
     refused_invocations: int = 0
+    tokens_spent: int = 0  # settled + reserved, from the journal (see rag_run_controls)
+    consecutive_final_failures: int = 0
+
+    @property
+    def early_stop(self) -> bool:
+        """The ``RunIntegrity.early_stop`` value: the run ended for any reason other than completing every question."""
+        return stop_is_early(self.stop_reason, len(self.not_run))
 
 
 def _second(moment: datetime) -> str:
@@ -144,7 +165,19 @@ class RunDriver:
                  corpus_keys: Mapping[int, str], annotate: Annotator,
                  sleep: Callable[[float], None] = time.sleep, call_cap: int = PROVIDER_CALL_CAP,
                  clock: Callable[[], float] = time.perf_counter,
-                 pipeline_runner: Callable[..., Any] = pipeline_module.run_chat_pipeline) -> None:
+                 pipeline_runner: Callable[..., Any] = pipeline_module.run_chat_pipeline,
+                 pacing_seconds: float = 0.0, circuit_breaker_threshold: int | None = None,
+                 token_budget: int | None = None, execution_gate: ExecutionGate | None = None) -> None:
+        # The controls default to off here; ``rag_run_prep.build_run_driver`` sets the approved C11 values.
+        if (isinstance(pacing_seconds, bool) or not isinstance(pacing_seconds, (int, float)) or pacing_seconds < 0
+                or math.isnan(pacing_seconds)):
+            raise ValueError("pacing_seconds must be a number >= 0")
+        if circuit_breaker_threshold is not None and (
+                type(circuit_breaker_threshold) is not int or circuit_breaker_threshold < 1):
+            raise ValueError("circuit_breaker_threshold must be None or an int >= 1")
+        self._pacing_seconds = float(pacing_seconds)
+        self._breaker_threshold = circuit_breaker_threshold
+        self._execution_gate = execution_gate
         self._pipeline = pipeline_runner
         self._session_factory = session_factory
         self._owner_id = owner_id
@@ -157,7 +190,9 @@ class RunDriver:
         self._clock = clock
         self.evidence = EvidenceFiles(evidence_dir)
         self.journal = JournalWriter(self.evidence.journal_path, run_id)
-        self.provider = CapturingProvider(inner_provider, self.journal, self.evidence, call_cap=call_cap)
+        self.provider = CapturingProvider(inner_provider, self.journal, self.evidence, call_cap=call_cap,
+                                          budget_gate=None if token_budget is None else RunTokenBudget(token_budget),
+                                          execution_gate=execution_gate)
         self._guard_database()
 
     def close(self) -> None:
@@ -190,16 +225,30 @@ class RunDriver:
         unreconciled: dict[str, str] = {}
         stop_reason = "completed"
         position = 0
+        executed = 0  # questions executed by this process: pacing separates them, and never precedes the first
         for position, item in enumerate(questions):
             state = self.journal.state.question(item.question_id)
             if not state.finished:
                 if should_stop is not None and should_stop():
                     stop_reason = "operator_stop"
                     break
-                if not self.provider.can_admit_question(item.question_id):
-                    stop_reason = "capacity"
+                if breaker_tripped(self.journal.state, self._breaker_threshold):  # the streak comes from the journal
+                    stop_reason = STOP_CIRCUIT_BREAKER
                     break
+                refusal = self.provider.admission_refusal(item.question_id)  # "capacity" | "budget" | None
+                if refusal is not None:
+                    stop_reason = refusal
+                    break
+                if self._execution_gate is not None:  # before every question this process executes (also on resume)
+                    try:
+                        self._execution_gate.verify()
+                    except Exception:  # noqa: BLE001 - any failure to verify refuses execution; nothing is exposed
+                        stop_reason = STOP_IDENTITY
+                        break
+                if executed and self._pacing_seconds > 0:
+                    self._sleep(self._pacing_seconds)  # not a retry sleep: it is never journaled as one
                 self._execute(item, state)
+                executed += 1
             try:
                 record = self._build_record(item)
             except (ReconciliationError, EvaluationDataError) as exc:
@@ -219,9 +268,12 @@ class RunDriver:
         not_run = tuple(q.question_id for q in questions[position:])
         if stop_reason == "completed" and not_run:  # pragma: no cover - the loop only ends early with a reason
             stop_reason = "operator_stop"
-        self.journal.append("run_stopped", reason=stop_reason, not_run=len(not_run))
+        spent = compute_budget_state(self.journal.state).spent
+        streak = consecutive_final_failures(self.journal.state)
+        self.journal.append("run_stopped", reason=stop_reason, not_run=len(not_run), tokens_spent=spent,
+                            consecutive_final_failures=streak)
         return DriverRunResult(self._run_id, tuple(records), unreconciled, not_run, stop_reason,
-                               self.journal.state.calls_started, self.journal.state.refused)
+                               self.journal.state.calls_started, self.journal.state.refused, spent, streak)
 
     # ---------- one question ----------
 
@@ -365,7 +417,7 @@ class RunDriver:
                 raise ReconciliationError("published_answer_missing")
             pub_hash, pub_chars = sha256_text(published_text), len(published_text)
             citations = tuple(CitationRecord(**values) for values in db_citations)  # type: ignore[arg-type]
-            annotation = self._annotate(published_text, item.section)
+            annotation = self._annotate(published_text, len(citations))  # the persisted message_citations rows
             if capture.status is CaptureStatus.VERIFIED and raw_text is not None and rebuilt_sources is not None:
                 invalid = resolve_citations(raw_text, rebuilt_sources).invalid_marker_count
         return QuestionRecord(

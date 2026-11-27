@@ -90,7 +90,7 @@ def make_world(owner, texts=("chunk number 0", "chunk number 1", "chunk number 2
     return document, ids
 
 
-def annotate(text, section):
+def annotate(text, citation_count):
     return AbstentionAnnotation(AbstentionClass.NONE, False, (), ScriptProfile.LATIN)
 
 
@@ -112,7 +112,7 @@ def make_driver(tmp_path, world, script, *, embedder=None, call_cap=48, sleeps=N
     driver = RunDriver(
         session_factory=SessionLocal, owner_id=owner, inner_provider=inner, embedder=embedder or FakeEmbedder(),
         settings=SETTINGS, evidence_dir=tmp_path / "evidence", run_id=run_id, corpus_keys={document: "doc-a"},
-        annotate=annotate, sleep=(sleeps.append if sleeps is not None else (lambda s: None)), call_cap=call_cap,
+        annotate=extra.pop("annotate", annotate), sleep=(sleeps.append if sleeps is not None else (lambda s: None)), call_cap=call_cap,
         **extra)
     return driver, inner
 
@@ -219,8 +219,8 @@ def test_provider_exception_settles_uncertain_with_its_class_recorded(tmp_path, 
 def test_unpublished_and_published_records_carry_the_abstention_hook_only_when_published(tmp_path, world):
     seen = []
 
-    def spy(text, section):
-        seen.append((text, section))
+    def spy(*args):
+        seen.append(args)  # exactly (published text, persisted citation count): nothing else is passed
         return AbstentionAnnotation(AbstentionClass.NONE, False, (), ScriptProfile.LATIN)
 
     owner, document, _ = world
@@ -229,7 +229,29 @@ def test_unpublished_and_published_records_carry_the_abstention_hook_only_when_p
                        embedder=FakeEmbedder(), settings=SETTINGS, evidence_dir=tmp_path / "e", run_id="r1",
                        corpus_keys={document: "d"}, annotate=spy, sleep=lambda s: None)
     result = driver.run([question("q1", Section.UNANSWERABLE), question("q2")])
-    assert seen == [("a [1]", Section.UNANSWERABLE)] and len(result.questions) == 2
+    assert seen == [("a [1]", 1)] and len(result.questions) == 2
+
+
+@pytest.mark.parametrize("raw,count", [("Chunk zero says so [1] and also [9].", 1), ("Nothing is cited here.", 0)])
+def test_the_hook_receives_the_persisted_citation_count(tmp_path, world, raw, count):
+    seen = []
+
+    def spy(text, citation_count):
+        seen.append((text, citation_count))
+        return annotate(text, citation_count)
+
+    driver, _ = make_driver(tmp_path, world, [completed(raw, USAGE)], annotate=spy)
+    (record,) = driver.run([question()]).questions
+    assert len(record.citations) == count
+    assert seen == [(record_text(driver, record), count)]
+
+
+def record_text(driver, record):
+    """The published text is the one whose hash the record carries (invalid markers already removed)."""
+    for candidate in ("Chunk zero says so [1] and also.", "Nothing is cited here."):
+        if sha256_text(candidate) == record.published_answer_sha256:
+            return candidate
+    raise AssertionError("unexpected published answer")
 
 
 # ---------------------------------------------------------------- reconstruction
