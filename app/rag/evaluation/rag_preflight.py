@@ -21,7 +21,7 @@ Checks
   dataset             ``load_freeze_binding`` + ``load_dev_inputs``: pinned freeze record, dataset version, hashes,
                       counts, label binding; the loaders must agree.
   runtime_config      model, daily quota and system-prompt hash against the approved expectations; every approved
-                      constant (budgets, timeout, lease, cap, seed, resamples, confidence, pacing, breaker, 217,152).
+                      constant (budgets, timeout, lease, cap, seed, resamples, confidence, pacing, call interval, breaker, 217,152).
   scratch_database    the name is not the application database and is the expected one; a snapshot read through the
                       guarded read-only query function matches the approved fingerprint, row counts and signatures.
   evidence_directory  absolute and canonical (``rag_capture.clean_absolute``: resolving it changes nothing but case, so a
@@ -107,6 +107,7 @@ from app.rag.evaluation.rag_report import (
 from app.rag.evaluation.rag_run_controls import (
     C11_RUN_TOKEN_BUDGET,
     CIRCUIT_BREAKER_THRESHOLD,
+    MIN_CALL_INTERVAL_SECONDS,
     PACING_SECONDS,
 )
 from app.rag.evaluation.report import hash_source_bytes
@@ -502,15 +503,16 @@ def approved_constants() -> dict[str, Any]:
         "provider_timeout_seconds": PROVIDER_TIMEOUT_SECONDS, "lease_seconds": LEASE_SECONDS,
         "max_request_reservation": MAX_REQUEST_RESERVATION, "provider_call_cap": PROVIDER_CALL_CAP,
         "max_calls_per_question": MAX_CALLS_PER_QUESTION, "run_token_budget": C11_RUN_TOKEN_BUDGET,
-        "pacing_seconds": PACING_SECONDS, "circuit_breaker_threshold": CIRCUIT_BREAKER_THRESHOLD,
-        "bootstrap_seed": C11_BOOTSTRAP_SEED, "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "pacing_seconds": PACING_SECONDS, "min_call_interval_seconds": MIN_CALL_INTERVAL_SECONDS,
+        "circuit_breaker_threshold": CIRCUIT_BREAKER_THRESHOLD, "bootstrap_seed": C11_BOOTSTRAP_SEED, "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
         "confidence_level": CONFIDENCE_LEVEL, "idempotency_key_scheme": IDEMPOTENCY_KEY_SCHEME}
 
 
 FROZEN_CONSTANTS: Mapping[str, Any] = {
     "top_k": 4, "prompt_token_budget": 3500, "max_completion_tokens": 1024, "provider_timeout_seconds": 30,
     "lease_seconds": 60, "max_request_reservation": 4524, "provider_call_cap": 48, "max_calls_per_question": 2,
-    "run_token_budget": 217_152, "pacing_seconds": 5.0, "circuit_breaker_threshold": 3, "bootstrap_seed": 42,
+    "run_token_budget": 217_152, "pacing_seconds": 5.0, "min_call_interval_seconds": 14.0,
+    "circuit_breaker_threshold": 3, "bootstrap_seed": 42,
     "bootstrap_resamples": 10_000, "confidence_level": 0.95, "idempotency_key_scheme": "c11.{run_id}.{question_id}"}
 
 
@@ -528,7 +530,8 @@ def check_runtime_config(model: str, daily_token_limit: int, expectations: Expec
     facts = {"model": model, "daily_token_limit": daily_token_limit, "system_prompt_sha256": prompt_hash,
              **{k: v for k, v in approved_constants().items() if k not in ("run_token_budget", "provider_call_cap",
                                                                           "max_calls_per_question",
-                                                                          "max_request_reservation")}}
+                                                                          "max_request_reservation",
+                                                                          "min_call_interval_seconds")}}
     return findings, facts
 
 

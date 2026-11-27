@@ -98,6 +98,7 @@ def test_orchestration_order_and_wiring():
     assert built["corpus_keys"] == {1: "k"}
     assert captured["inputs"].model == "m" and captured["inputs"].embedder_signature == "emb"
     assert "annotate" not in built and "execution_gate" not in built and "pacing_seconds" not in built
+    assert "min_call_interval_seconds" not in built
 
 
 def test_preflight_failure_builds_no_provider_and_no_driver():

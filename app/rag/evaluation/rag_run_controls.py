@@ -21,6 +21,14 @@ Run token budget (``C11_RUN_TOKEN_BUDGET`` = provider-call cap x maximum per-cal
     (``run_budget``, charge 0) if it does not fit then. This is a conservative engineering budget, not a spending guarantee: the estimator is a heuristic and
     real usage can exceed a reservation. It sits beside, and never replaces, the provider-call cap and the daily quota.
 
+Minimum call interval (``MIN_CALL_INTERVAL_SECONDS``)
+    The provider's per-minute token limit (8,000 tokens a minute for the run's model and account) is the binding limit:
+    calls of about 1,500 tokens made every 5 to 6 seconds drained it and produced rate limits. Consecutive provider
+    calls, a retry included, therefore start at least this far apart. It is enforced where every call passes
+    (``CapturingProvider.generate``), measured start to start, and it adds to the provider's ``retry-after`` wait rather
+    than replacing it: the wait before a call is whatever of the interval has not already elapsed since the previous
+    call started, and a retry's ``retry-after`` sleep counts as elapsed time. It never delays a call that is refused.
+
 Circuit breaker
     A question's final provider result is a failure when its last finished call did not complete. A rate limit
     followed by a successful retry is a success (only the last call counts); a question that made no provider call
@@ -41,6 +49,7 @@ from app.rag.evaluation.rag_capture import (
 
 C11_RUN_TOKEN_BUDGET = 217_152
 PACING_SECONDS = 5.0
+MIN_CALL_INTERVAL_SECONDS = 14.0  # call start to call start, retries included (the 8,000 tokens/minute limit at ~1,500/call)
 CIRCUIT_BREAKER_THRESHOLD = 3
 
 STOP_CAPACITY = "capacity"
@@ -145,5 +154,5 @@ def early_stop(stop_reason: str, not_run: int = 0) -> bool:
     return stop_reason != "completed" or not_run > 0
 
 
-__all__ = ["STOP_IDENTITY", "early_stop", "C11_RUN_TOKEN_BUDGET", "CIRCUIT_BREAKER_THRESHOLD", "PACING_SECONDS", "PROVIDER_CALL_CAP", "BudgetState",
+__all__ = ["STOP_IDENTITY", "early_stop", "C11_RUN_TOKEN_BUDGET", "CIRCUIT_BREAKER_THRESHOLD", "MIN_CALL_INTERVAL_SECONDS", "PACING_SECONDS", "PROVIDER_CALL_CAP", "BudgetState",
            "RunTokenBudget", "breaker_tripped", "compute_budget_state", "consecutive_final_failures", "settled_charge"]

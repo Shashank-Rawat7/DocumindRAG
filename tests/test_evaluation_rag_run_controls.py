@@ -11,8 +11,10 @@ import pytest
 from pydantic import SecretStr
 
 from app.core.chat_config import (
+    LEASE_SECONDS,
     MAX_COMPLETION_TOKENS,
     MAX_REQUEST_RESERVATION,
+    PROVIDER_TIMEOUT_SECONDS,
     ChatSettings,
 )
 from app.rag.chat_prompt import estimate_prompt_tokens
@@ -368,14 +370,14 @@ def test_the_streak_follows_finishing_order_not_start_order(tmp_path):
 
 # ---- the driver loop: pacing, breaker, budget, cap, resume ---------------------------------------------------------
 def make_driver(tmp_path, script, *, sleeps, pacing=5.0, threshold=3, budget=c.C11_RUN_TOKEN_BUDGET, call_cap=48,
-                executed=None, gate=None):
+                executed=None, gate=None, min_interval=0.0):
     """A RunDriver whose database steps are replaced. ``script`` maps question id -> provider results to play."""
     queue = [item for qid in script for item in script[qid]]
     driver = d.RunDriver(
         session_factory=FakeSessions(), owner_id=1, inner_provider=Inner(queue), embedder=object(), settings=SETTINGS,
         evidence_dir=tmp_path / "evidence", run_id="run-1", corpus_keys={}, annotate=a.annotate, sleep=sleeps.append,
         call_cap=call_cap, pacing_seconds=pacing, circuit_breaker_threshold=threshold, token_budget=budget,
-        execution_gate=gate)
+        execution_gate=gate, min_call_interval_seconds=min_interval)
 
     def execute(item, state):
         if executed is not None:
@@ -445,6 +447,26 @@ def test_pacing_is_off_by_default_in_the_driver_and_set_by_the_factory(tmp_path)
     make_driver(tmp_path, script, sleeps=sleeps, pacing=0.0, threshold=None, budget=None).run(items(script))
     assert sleeps == []
     assert (c.PACING_SECONDS, c.CIRCUIT_BREAKER_THRESHOLD, c.C11_RUN_TOKEN_BUDGET) == (5.0, 3, 217_152)
+
+
+def test_the_call_interval_is_14_seconds_and_leaves_room_inside_the_attempt_lease():
+    assert c.MIN_CALL_INTERVAL_SECONDS == 14.0
+    # the wait happens while the pipeline's attempt is running: the interval plus the provider timeout must fit the lease
+    assert c.MIN_CALL_INTERVAL_SECONDS + PROVIDER_TIMEOUT_SECONDS < LEASE_SECONDS
+
+
+def test_the_driver_gives_its_sleep_and_the_interval_to_the_provider_wrapper(tmp_path):
+    script = {"q1": [completed("x", usage(10))], "q2": [completed("x", usage(10))]}
+    sleeps = []
+    make_driver(tmp_path, script, sleeps=sleeps, pacing=0.0, min_interval=14.0).run(items(script))
+    assert len(sleeps) == 1 and 13.5 < sleeps[0] <= 14.0  # only the second call waits; the first has no predecessor
+
+
+def test_the_call_interval_adds_to_the_question_pacing_and_does_not_replace_it(tmp_path):
+    script = {"q1": [completed("x", usage(10))], "q2": [completed("x", usage(10))]}
+    sleeps = []
+    make_driver(tmp_path, script, sleeps=sleeps, pacing=5.0, min_interval=14.0).run(items(script))
+    assert len(sleeps) == 2 and sleeps[0] == 5.0 and 13.5 < sleeps[1] <= 14.0  # the fake sleep does not advance real time
 
 
 def test_three_consecutive_final_failures_stop_the_run_and_the_stop_is_journaled(tmp_path):
@@ -520,7 +542,9 @@ def test_the_breaker_is_checked_before_capacity_and_budget(tmp_path):
 
 @pytest.mark.parametrize("bad", [{"pacing_seconds": -1}, {"pacing_seconds": True}, {"pacing_seconds": float("nan")},
                                  {"circuit_breaker_threshold": 0}, {"circuit_breaker_threshold": True},
-                                 {"token_budget": 100}])
+                                 {"token_budget": 100}, {"min_call_interval_seconds": -1},
+                                 {"min_call_interval_seconds": True}, {"min_call_interval_seconds": float("nan")},
+                                 {"min_call_interval_seconds": float("inf")}])
 def test_driver_arguments_are_validated(tmp_path, bad):
     with pytest.raises(ValueError):
         d.RunDriver(session_factory=FakeSessions(), owner_id=1, inner_provider=Inner([]), embedder=object(),
@@ -540,6 +564,7 @@ def test_the_factory_applies_the_approved_controls(tmp_path):
     driver = p.build_run_driver(preflight_identity=IDENT, preflight_gate_files_sha256=GATE, **factory_arguments(tmp_path))
     try:
         assert driver._pacing_seconds == 5.0 and driver._breaker_threshold == 3
+        assert driver.provider._min_interval == 14.0 == p.MIN_CALL_INTERVAL_SECONDS
         assert driver.provider._gate.budget == 217_152 == p.C11_RUN_TOKEN_BUDGET
         assert driver.provider.call_cap == 48
     finally:
@@ -547,7 +572,7 @@ def test_the_factory_applies_the_approved_controls(tmp_path):
 
 
 @pytest.mark.parametrize("name,value", [("pacing_seconds", 1.0), ("circuit_breaker_threshold", 5),
-                                        ("token_budget", 1_000_000)])
+                                        ("token_budget", 1_000_000), ("min_call_interval_seconds", 1.0)])
 def test_the_factory_refuses_changed_controls(tmp_path, name, value):
     with pytest.raises(p.RunPrepError) as exc:
         p.build_run_driver(preflight_identity=IDENT, preflight_gate_files_sha256=GATE, **factory_arguments(tmp_path, **{name: value}))
@@ -692,13 +717,13 @@ def test_the_gate_is_verified_before_every_executed_question_and_every_provider_
     script = {f"q{i}": [completed("x", usage(10))] for i in range(1, 4)}
     gate = Gate()
     result = make_driver(tmp_path, script, sleeps=[], gate=gate).run(items(script))
-    assert result.stop_reason == "completed" and gate.calls == 6  # (driver + wrapper) x 3 questions, none cached
+    assert result.stop_reason == "completed" and gate.calls == 9  # (driver + wrapper before and after the wait) x 3 questions, none cached
 
 
 def test_a_gate_that_fails_after_an_earlier_success_stops_the_run_before_the_next_question(tmp_path):
     script = {f"q{i}": [completed("x", usage(10))] for i in range(1, 4)}
     executed = []
-    gate = Gate(fail_from=3)  # q1: driver check, provider call; q2: the driver's check is the third call
+    gate = Gate(fail_from=4)  # q1: driver check, two provider-call checks; q2: the driver's check is the fourth call
     driver = make_driver(tmp_path, script, sleeps=[], executed=executed, gate=gate)
     result = driver.run(items(script))
     assert result.stop_reason == "identity_unverified" and result.early_stop

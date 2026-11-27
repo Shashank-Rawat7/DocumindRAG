@@ -7,6 +7,17 @@ invocation it records, in an fsynced JSONL journal:
     invocation -> call_refused                    (the cap or the per-question limit was hit; nothing was called)
     invocation -> call_started -> call_finished   (one real ``generate()`` of the underlying provider)
 
+The refusal conditions are decided first. Only a call that will be made waits for the minimum call interval and then
+passes the execution gate a second time, and only after that are ``invocation`` and ``call_started`` written. A refusal
+by that second check therefore raises ``ExecutionRefused`` with nothing journaled (no dangling invocation, no call
+counted, no budget charged), exactly like the first check.
+
+Lease note: the wait happens inside the attempt's 60 s lease (taken by ``start_attempt`` just before the call). The
+provider's configured timeout phases add up to 38 s (connect 3, write 3, pool 2, read 30), which is NOT a strict
+wall-clock bound: the read timeout measures inactivity between chunks. With the 14 s interval the nominal time left
+under the lease is therefore 60 - 14 - 38 = 8 s. A slow or trickling response can exceed that and end in
+``LEASE_EXPIRED`` (the pipeline then stops that question and never regenerates). This is a known limit, not a bound.
+
 ``call_started`` is written (and fsynced) BEFORE the underlying call, so a crash during a call leaves a
 dangling ``call_started`` as evidence. The exact system and user messages go to ``prompts.jsonl`` and the raw
 provider answer to ``raw_answers.jsonl``; the journal itself carries only hashes, counts and timings. All three
@@ -20,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from collections.abc import Callable
@@ -479,16 +491,20 @@ class ExecutionRefused(Exception):
 
 class CapturingProvider:
     """Wraps a ``ChatProvider``; enforces the run cap, the per-question limit and (when given) the run token budget
-    at every invocation."""
+    at every invocation, and keeps consecutive provider calls at least ``min_call_interval_seconds`` apart."""
 
     def __init__(self, inner: ChatProvider, journal: JournalWriter, evidence: EvidenceFiles, *,
                  call_cap: int = PROVIDER_CALL_CAP, max_calls_per_question: int = MAX_CALLS_PER_QUESTION,
                  clock: Callable[[], float] = time.perf_counter, budget_gate: BudgetGate | None = None,
-                 execution_gate: ExecutionGate | None = None) -> None:
+                 execution_gate: ExecutionGate | None = None, min_call_interval_seconds: float = 0.0,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         if type(call_cap) is not int or not 1 <= call_cap <= PROVIDER_CALL_CAP:
             raise ValueError(f"call_cap must be an int from 1 to {PROVIDER_CALL_CAP}")
         if type(max_calls_per_question) is not int or not 1 <= max_calls_per_question <= MAX_CALLS_PER_QUESTION:
             raise ValueError(f"max_calls_per_question must be an int from 1 to {MAX_CALLS_PER_QUESTION}")
+        if (isinstance(min_call_interval_seconds, bool) or not isinstance(min_call_interval_seconds, (int, float))
+                or not math.isfinite(min_call_interval_seconds) or min_call_interval_seconds < 0):
+            raise ValueError("min_call_interval_seconds must be a finite number >= 0")
         self._inner = inner
         self._journal = journal
         self._evidence = evidence
@@ -497,6 +513,9 @@ class CapturingProvider:
         self._clock = clock
         self._gate = budget_gate
         self._execution_gate = execution_gate
+        self._min_interval = float(min_call_interval_seconds)
+        self._sleep = sleep
+        self._last_call_start: float | None = None  # clock reading when the previous provider call started (this process)
         self._question_id: str | None = None
 
     @property
@@ -518,6 +537,25 @@ class CapturingProvider:
             return "budget"
         return None
 
+    def _verify_execution(self) -> None:
+        if self._execution_gate is not None:
+            try:
+                self._execution_gate.verify()
+            except Exception:
+                raise ExecutionRefused("provider execution refused: the runtime identity is not verified") from None
+
+    def _wait_for_interval(self) -> int:
+        """Sleep until ``min_call_interval_seconds`` have passed since the previous call started; return the wait in
+        milliseconds (0 if none was needed). The elapsed time already includes any ``retry-after`` sleep the pipeline
+        took before a retry, so the wait satisfies both. The first call of a process, and a zero interval, never wait."""
+        if self._min_interval <= 0 or self._last_call_start is None:
+            return 0
+        remaining = self._min_interval - (self._clock() - self._last_call_start)
+        if remaining <= 0:
+            return 0
+        self._sleep(remaining)
+        return _ms(remaining)
+
     def can_admit_question(self, question_id: str) -> bool:
         return self.admission_refusal(question_id) is None
 
@@ -532,11 +570,7 @@ class CapturingProvider:
     def generate(self, system_message: str, user_message: str) -> ProviderResult:
         # First thing, before anything is journaled or any provider is reached: every path that invokes the provider
         # (a fresh run, a resumed journal, any driver) passes through here, so the gate cannot be bypassed.
-        if self._execution_gate is not None:
-            try:
-                self._execution_gate.verify()
-            except Exception:
-                raise ExecutionRefused("provider execution refused: the runtime identity is not verified") from None
+        self._verify_execution()
         question_id = self._question_id
         if question_id is None:
             raise EvidenceError("the provider was invoked outside a question")
@@ -544,8 +578,7 @@ class CapturingProvider:
         q = state.question(question_id)
         index = len(q.invocations) + 1
         reserved = None if self._gate is None else self._gate.reserve_for(system_message, user_message)
-        self._journal.append("invocation", question_id=question_id, invocation_index=index)
-        if state.calls_started >= self._cap:
+        if state.calls_started >= self._cap:  # decided before anything is journaled or waited for
             reason = "run_cap"
         elif q.calls_started >= self._per_question:
             reason = "question_limit"
@@ -554,14 +587,19 @@ class CapturingProvider:
         else:
             reason = None
         if reason is not None:
+            self._journal.append("invocation", question_id=question_id, invocation_index=index)
             self._journal.append("call_refused", question_id=question_id, invocation_index=index, reason=reason)
             return rejected(codes.PROVIDER_REJECTED)  # the pipeline settles it atomically with charge 0
+        waited_ms = self._wait_for_interval()  # only a call that will be made waits: a refusal returned above
+        self._verify_execution()  # again: the wait left a gap since the first check; a refusal here journals nothing
+        self._journal.append("invocation", question_id=question_id, invocation_index=index)
         call_index = q.calls_started + 1
         self._journal.append("call_started", question_id=question_id, invocation_index=index,
                              call_index=call_index, system_sha256=sha256_text(system_message),
-                             user_sha256=sha256_text(user_message), reserved_tokens=reserved)
+                             user_sha256=sha256_text(user_message), reserved_tokens=reserved, wait_ms=waited_ms)
         self._evidence.write_prompt(question_id, index, system_message, user_message)  # before the call
         started = self._clock()
+        self._last_call_start = started  # set before the call, so a call that raises still counts as a start
         try:
             result = self._inner.generate(system_message, user_message)
             if type(result) is not ProviderResult:

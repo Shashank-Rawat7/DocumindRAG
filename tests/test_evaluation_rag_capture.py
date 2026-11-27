@@ -18,12 +18,15 @@ from app.rag.evaluation.rag_capture import (
     PROVIDER_CALL_CAP,
     CapturingProvider,
     EvidenceError,
+    ExecutionRefused,
     EvidenceFiles,
     JournalWriter,
     read_journal,
     replay_journal,
     sha256_text,
 )
+from app.core.chat_config import MAX_REQUEST_RESERVATION
+from app.rag.evaluation.rag_run_controls import RunTokenBudget, compute_budget_state
 from tests.chat_fakes import ScriptedProvider
 
 USAGE = ProviderUsage(prompt_tokens=50, completion_tokens=20)
@@ -561,3 +564,218 @@ def test_question_started_needs_a_valid_input_identity(tmp_path, bad):
     write_events(path, [START[0], event])
     with pytest.raises(EvidenceError):
         replay_journal(path)
+
+
+# ---------------------------------------------------------------------------------- the minimum call interval
+class FakeTime:
+    """A clock that only moves when told to (``advance``) or when the wrapper sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def paced(tmp_path, script, interval=14.0, **kw):
+    fake = FakeTime()
+    wrapper, inner, journal, evidence = make(tmp_path, script, min_call_interval_seconds=interval, clock=fake.clock,
+                                             sleep=fake.sleep, **kw)
+    return wrapper, inner, journal, fake
+
+
+def started_events(journal):
+    return [e for e in read_journal(journal._path)[0] if e["event"] == "call_started"]
+
+
+def test_the_first_call_of_a_process_never_waits_and_records_a_zero_wait(tmp_path):
+    wrapper, _, journal, fake = paced(tmp_path, [completed("a", USAGE)])
+    one_question(wrapper)
+    assert fake.slept == []
+    assert [e["wait_ms"] for e in started_events(journal)] == [0]
+
+
+def test_a_zero_interval_never_waits_whatever_the_spacing(tmp_path):
+    wrapper, _, journal, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)], interval=0.0)
+    one_question(wrapper, "q1")
+    one_question(wrapper, "q2")  # no time has passed between the two starts
+    assert fake.slept == [] and [e["wait_ms"] for e in started_events(journal)] == [0, 0]
+    direct, _, _, _ = make(tmp_path / "direct", [completed("a", USAGE)])  # the default is off
+    assert direct._min_interval == 0.0
+
+
+def test_the_next_call_waits_for_the_rest_of_the_interval_measured_start_to_start(tmp_path):
+    wrapper, _, journal, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)])
+    one_question(wrapper, "q1")
+    first_start = wrapper._last_call_start
+    fake.advance(3.0)  # the first call and the pipeline's own work took 3 s after it started
+    one_question(wrapper, "q2")
+    assert fake.slept == [pytest.approx(11.0)]
+    assert wrapper._last_call_start - first_start == pytest.approx(14.0)
+    assert [e["wait_ms"] for e in started_events(journal)] == [0, 11000]
+
+
+def test_the_interval_runs_from_the_previous_start_not_the_previous_end(tmp_path):
+    wrapper, inner, _, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)])
+    inner._on_call = lambda n: fake.advance(5.0)  # every provider call takes 5 s
+    one_question(wrapper, "q1")
+    first_start = wrapper._last_call_start
+    one_question(wrapper, "q2")
+    assert fake.slept == [pytest.approx(9.0)]  # 14 s after the start, i.e. 9 s after the end of a 5 s call
+    assert wrapper._last_call_start - first_start == pytest.approx(14.0)
+
+
+def test_a_call_made_after_more_than_the_interval_does_not_wait(tmp_path):
+    wrapper, _, journal, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)])
+    one_question(wrapper, "q1")
+    fake.advance(20.0)
+    one_question(wrapper, "q2")
+    assert fake.slept == [] and [e["wait_ms"] for e in started_events(journal)] == [0, 0]
+
+
+@pytest.mark.parametrize(("retry_after", "expected_wait"), [(4.0, 10.0), (13.5, 0.5), (15.0, None)])
+def test_a_retry_respects_both_the_retry_after_sleep_and_the_interval(tmp_path, retry_after, expected_wait):
+    """The pipeline sleeps ``retry-after`` before the retry; that time counts toward the interval, so the retry starts
+    at least ``max(retry_after, interval)`` after the call it retries (never less than either)."""
+    wrapper, _, journal, fake = paced(tmp_path, [rate_limited(int(retry_after * 1000)), completed("b", USAGE)])
+    journal.append("question_started", question_id="q1", request_id=1, idempotency_key="k", input_sha256="c" * 64)
+    wrapper.begin_question("q1")
+    wrapper.generate(SYSTEM, USER)
+    first_start = wrapper._last_call_start
+    fake.advance(retry_after)  # the pipeline's own ``sleep(retry_after_ms / 1000)``
+    wrapper.generate(SYSTEM, USER)
+    wrapper.end_question()
+    assert fake.slept == ([] if expected_wait is None else [pytest.approx(expected_wait)])
+    assert wrapper._last_call_start - first_start >= max(retry_after, 14.0) - 1e-9
+
+
+def test_the_wait_precedes_the_invocation_event_and_the_call_started_event(tmp_path):
+    seen = []
+    fake = FakeTime()
+    wrapper, _, journal, _ = make(tmp_path, [completed("a", USAGE), completed("b", USAGE)],
+                                  min_call_interval_seconds=14.0, clock=fake.clock,
+                                  sleep=lambda seconds: (seen.append([e["event"] for e in read_journal(journal._path)[0]]),
+                                                         fake.sleep(seconds)))
+    one_question(wrapper, "q1")
+    fake.advance(1.0)
+    one_question(wrapper, "q2")
+    assert len(seen) == 1 and seen[0][-1] == "question_started"  # no invocation, no call_started, no prompt yet
+    events = [e["event"] for e in read_journal(journal._path)[0]]
+    assert events[-3:-1] == ["invocation", "call_started"]
+
+
+def test_a_call_that_raises_still_counts_as_a_start(tmp_path):
+    wrapper, _, _, fake = paced(tmp_path, [RuntimeError("boom"), completed("b", USAGE)])
+    with pytest.raises(RuntimeError):
+        one_question(wrapper, "q1")
+    fake.advance(2.0)
+    one_question(wrapper, "q2")
+    assert fake.slept == [pytest.approx(12.0)]
+
+
+def test_refused_calls_never_wait_and_never_move_the_interval(tmp_path):
+    # run cap
+    wrapper, inner, journal, fake = paced(tmp_path / "cap", [completed("a", USAGE)], call_cap=1)
+    one_question(wrapper, "q1")
+    start = wrapper._last_call_start
+    fake.advance(1.0)
+    refused = one_question(wrapper, "q2")[0]
+    assert refused.error_code == "provider_rejected" and fake.slept == [] and wrapper._last_call_start == start
+    assert journal.state.questions["q2"].invocations[1].refusal_reason == "run_cap"
+    # per-question limit
+    wrapper, inner, journal, fake = paced(tmp_path / "limit", [rate_limited(10), rate_limited(10)])
+    one_question(wrapper, "q1", n=2)
+    slept_for_two = list(fake.slept)
+    wrapper.begin_question("q1")
+    start = wrapper._last_call_start
+    third = wrapper.generate(SYSTEM, USER)  # the third invocation of the question
+    wrapper.end_question()
+    assert third.error_code == "provider_rejected" and fake.slept == slept_for_two and wrapper._last_call_start == start
+    assert journal.state.questions["q1"].invocations[3].refusal_reason == "question_limit"
+    # run token budget: the first call fits and its actual usage leaves no room for another reservation
+    big = ProviderUsage(prompt_tokens=4000, completion_tokens=400)
+    wrapper, inner, journal, fake = paced(tmp_path / "budget", [completed("a", big)],
+                                          budget_gate=RunTokenBudget(MAX_REQUEST_RESERVATION))
+    one_question(wrapper, "q1")
+    start = wrapper._last_call_start
+    fake.advance(1.0)
+    refused = one_question(wrapper, "q2")[0]
+    assert refused.error_code == "provider_rejected" and fake.slept == [] and wrapper._last_call_start == start
+    assert journal.state.questions["q2"].invocations[1].refusal_reason == "run_budget"
+
+
+def test_an_execution_gate_refusal_never_waits(tmp_path):
+    class Gate:
+        ok = True
+
+        def verify(self):
+            if not self.ok:
+                raise RuntimeError("identity differs")
+
+    gate = Gate()
+    wrapper, inner, _, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)], execution_gate=gate)
+    one_question(wrapper, "q1")
+    fake.advance(1.0)
+    gate.ok = False
+    with pytest.raises(ExecutionRefused):
+        one_question(wrapper, "q2")
+    assert fake.slept == [] and len(inner.calls) == 1
+
+
+class CountingGate:
+    """Verifies ``passes`` times, then refuses."""
+
+    def __init__(self, passes):
+        self.passes, self.calls = passes, 0
+
+    def verify(self):
+        self.calls += 1
+        if self.calls > self.passes:
+            raise RuntimeError("identity differs")
+
+
+def test_a_refusal_by_the_second_verification_leaves_no_trace(tmp_path):
+    # q1 passes both checks (2 verifications); q2 passes the first and is refused by the second, after the wait.
+    gate = CountingGate(passes=3)
+    wrapper, inner, journal, fake = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE)],
+                                          execution_gate=gate, budget_gate=RunTokenBudget(217_152))
+    one_question(wrapper, "q1")
+    last_start, spent = wrapper._last_call_start, compute_budget_state(journal.state).spent
+    fake.advance(1.0)
+    with pytest.raises(ExecutionRefused):
+        one_question(wrapper, "q2")
+    assert fake.slept == [pytest.approx(13.0)]  # the wait did happen before the second verification
+    assert len(inner.calls) == 1  # no provider call
+    q2 = journal.state.questions["q2"]
+    assert q2.invocations == {} and q2.pending is None and not q2.dangling  # nothing journaled, nothing dangling
+    assert journal.state.calls_started == 1  # no call counted
+    assert compute_budget_state(journal.state).spent == spent  # no budget charged
+    assert wrapper._last_call_start == last_start  # the interval did not move
+    assert [e["event"] for e in read_journal(journal._path)[0]].count("invocation") == 1
+
+
+def test_the_gate_is_verified_twice_for_a_paced_call_and_once_for_a_refused_one(tmp_path):
+    gate = CountingGate(passes=10)
+    wrapper, _, journal, _ = paced(tmp_path, [completed("a", USAGE), completed("b", USAGE), completed("c", USAGE)],
+                                   call_cap=1, execution_gate=gate)
+    one_question(wrapper, "q1")
+    assert gate.calls == 2  # before the refusal decision, and again after the wait (a first call waits 0 s)
+    one_question(wrapper, "q2")  # refused by the run cap: decided first, so one verification, no wait, no second
+    assert gate.calls == 3
+    assert journal.state.questions["q2"].invocations[1].refusal_reason == "run_cap"
+
+
+@pytest.mark.parametrize("bad", [-1, -0.5, float("nan"), float("inf"), True, "14", None])
+def test_the_interval_argument_must_be_a_finite_non_negative_number(tmp_path, bad):
+    evidence = EvidenceFiles(tmp_path / "e")
+    journal = JournalWriter(evidence.journal_path, "r")
+    with pytest.raises(ValueError):
+        CapturingProvider(ScriptedProvider([]), journal, evidence, min_call_interval_seconds=bad)  # type: ignore[arg-type]

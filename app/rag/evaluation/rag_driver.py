@@ -167,11 +167,15 @@ class RunDriver:
                  clock: Callable[[], float] = time.perf_counter,
                  pipeline_runner: Callable[..., Any] = pipeline_module.run_chat_pipeline,
                  pacing_seconds: float = 0.0, circuit_breaker_threshold: int | None = None,
-                 token_budget: int | None = None, execution_gate: ExecutionGate | None = None) -> None:
+                 token_budget: int | None = None, execution_gate: ExecutionGate | None = None,
+                 min_call_interval_seconds: float = 0.0) -> None:
         # The controls default to off here; ``rag_run_prep.build_run_driver`` sets the approved C11 values.
         if (isinstance(pacing_seconds, bool) or not isinstance(pacing_seconds, (int, float)) or pacing_seconds < 0
                 or math.isnan(pacing_seconds)):
             raise ValueError("pacing_seconds must be a number >= 0")
+        if (isinstance(min_call_interval_seconds, bool) or not isinstance(min_call_interval_seconds, (int, float))
+                or not math.isfinite(min_call_interval_seconds) or min_call_interval_seconds < 0):
+            raise ValueError("min_call_interval_seconds must be a finite number >= 0")
         if circuit_breaker_threshold is not None and (
                 type(circuit_breaker_threshold) is not int or circuit_breaker_threshold < 1):
             raise ValueError("circuit_breaker_threshold must be None or an int >= 1")
@@ -192,7 +196,8 @@ class RunDriver:
         self.journal = JournalWriter(self.evidence.journal_path, run_id)
         self.provider = CapturingProvider(inner_provider, self.journal, self.evidence, call_cap=call_cap,
                                           budget_gate=None if token_budget is None else RunTokenBudget(token_budget),
-                                          execution_gate=execution_gate)
+                                          execution_gate=execution_gate,
+                                          min_call_interval_seconds=min_call_interval_seconds, sleep=sleep)
         self._guard_database()
 
     def close(self) -> None:

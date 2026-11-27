@@ -341,6 +341,7 @@ def test_the_approved_constants_are_exactly_the_frozen_ones():
     frozen = pf.FROZEN_CONSTANTS
     assert (frozen["run_token_budget"], frozen["provider_call_cap"], frozen["max_request_reservation"]) == (217_152, 48, 4524)
     assert (frozen["pacing_seconds"], frozen["circuit_breaker_threshold"], frozen["max_calls_per_question"]) == (5.0, 3, 2)
+    assert frozen["min_call_interval_seconds"] == 14.0 and type(frozen["min_call_interval_seconds"]) is float
     assert (frozen["bootstrap_seed"], frozen["bootstrap_resamples"], frozen["confidence_level"]) == (42, 10_000, 0.95)
 
 
@@ -351,6 +352,8 @@ def test_matching_settings_pass_and_the_facts_carry_the_identity_fields():
     assert facts["system_prompt_sha256"] == sha(pf.SYSTEM_PROMPT.encode())
     assert {"top_k", "prompt_token_budget", "max_completion_tokens", "provider_timeout_seconds", "lease_seconds",
             "pacing_seconds", "circuit_breaker_threshold", "idempotency_key_scheme"} <= set(facts)
+    # like the cap and the budget, the call interval is bound by the frozen table but is not a field of the closed identity
+    assert "min_call_interval_seconds" not in facts
 
 
 @pytest.mark.parametrize("model,limit,over,expected", [
@@ -361,7 +364,8 @@ def test_a_config_mismatch_is_a_finding(model, limit, over, expected):
     assert pf.Finding(pf.CONFIG_MISMATCH, expected) in findings
 
 
-@pytest.mark.parametrize("name,value", [("PACING_SECONDS", 1.0), ("CIRCUIT_BREAKER_THRESHOLD", 4), ("C11_RUN_TOKEN_BUDGET", 25_000),
+@pytest.mark.parametrize("name,value", [("PACING_SECONDS", 1.0), ("MIN_CALL_INTERVAL_SECONDS", 13.0), ("CIRCUIT_BREAKER_THRESHOLD", 4),
+                                        ("C11_RUN_TOKEN_BUDGET", 25_000),
                                         ("C11_BOOTSTRAP_SEED", 7), ("TOP_K", 5), ("PROVIDER_CALL_CAP", 49),
                                         ("BOOTSTRAP_RESAMPLES", 999)])
 def test_a_drifted_constant_is_a_finding(monkeypatch, name, value):

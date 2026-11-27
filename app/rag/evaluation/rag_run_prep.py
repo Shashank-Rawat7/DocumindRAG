@@ -45,6 +45,7 @@ from app.rag.evaluation.rag_report import (
 from app.rag.evaluation.rag_run_controls import (
     C11_RUN_TOKEN_BUDGET,
     CIRCUIT_BREAKER_THRESHOLD,
+    MIN_CALL_INTERVAL_SECONDS,
     PACING_SECONDS,
 )
 from app.rag.evaluation.schema import Question
@@ -52,8 +53,9 @@ from app.rag.evaluation.schema import Question
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEV_SPLIT = "dev"
 # The approved controls (defined in ``rag_run_controls``): 217,152 tokens (48 calls x 4,524), 5 s between questions,
-# stop after 3 consecutive final provider failures. ``build_run_driver`` applies them and refuses to change them.
-_FIXED_CONTROLS = ("pacing_seconds", "circuit_breaker_threshold", "token_budget")
+# 14 s between consecutive provider-call starts (retries included), stop after 3 consecutive final provider failures.
+# ``build_run_driver`` applies them and refuses to change them.
+_FIXED_CONTROLS = ("pacing_seconds", "min_call_interval_seconds", "circuit_breaker_threshold", "token_budget")
 
 
 class RunPrepError(Exception):
@@ -323,7 +325,7 @@ def build_run_driver(*, preflight_identity: RuntimeIdentity, preflight_gate_file
     the digest of its own files); both are required, and the driver (and its capture wrapper) will refuse to reach the
     provider unless they still hold and every runtime module is imported from its own file under ``repo_root``.
 
-    A different ``annotate``, pacing, breaker threshold or token budget is refused, not ignored. All other arguments
+    A different ``annotate``, pacing, call interval, breaker threshold or token budget is refused, not ignored. All other arguments
     go to ``RunDriver`` unchanged, so its guards (scratch database, evidence outside Git, the 48-call cap) apply.
     """
     if annotate is not None:
@@ -335,12 +337,13 @@ def build_run_driver(*, preflight_identity: RuntimeIdentity, preflight_gate_file
     if changed:
         raise RunPrepError("CONTROLS_FIXED", ", ".join(changed))
     return RunDriver(annotate=rag_abstention.annotate, pacing_seconds=PACING_SECONDS,
+                     min_call_interval_seconds=MIN_CALL_INTERVAL_SECONDS,
                      circuit_breaker_threshold=CIRCUIT_BREAKER_THRESHOLD, token_budget=C11_RUN_TOKEN_BUDGET,
                      execution_gate=gate, **driver_arguments)
 
 
 __all__ = ["C11_RUN_TOKEN_BUDGET", "CIRCUIT_BREAKER_THRESHOLD", "IMPORT_OUTSIDE_REPO", "IMPORT_UNRESOLVED",
-           "IMPORT_WRONG_FILE", "MAX_REQUEST_RESERVATION", "PACING_SECONDS", "PROVIDER_CALL_CAP",
+           "IMPORT_WRONG_FILE", "MAX_REQUEST_RESERVATION", "MIN_CALL_INTERVAL_SECONDS", "PACING_SECONDS", "PROVIDER_CALL_CAP",
            "PreflightIdentityGate", "RunPrepError", "RuntimeIdentity", "build_run_driver", "check_loaded_imports",
            "collect_gate_files_sha256", "collect_runtime_identity", "loaded_module_origin", "origin_problem",
            "to_eval_question", "to_eval_questions"]
