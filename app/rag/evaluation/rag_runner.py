@@ -234,7 +234,8 @@ def real_deps() -> RunnerDeps:  # pragma: no cover - touches the real database, 
             with pool_db.read_only_session(engine, upload_root=args.corpus_dir) as session:
                 facts = pool_db.documents_from_rows(session.document_rows(files))
             mapped = pool.map_documents(
-                dev.manifest, facts.documents, owner_id=args.owner_id, embedding_id=facts.signature,
+                dev.manifest, facts.documents, owner_id=args.owner_id,
+                embedding_id=f"{app_settings.embedding_model_id}@{app_settings.embedding_model_revision}",
                 expected_filenames={f.corpus_key: f.filename for f in files})
             return dict(mapped.key_by_id)
 

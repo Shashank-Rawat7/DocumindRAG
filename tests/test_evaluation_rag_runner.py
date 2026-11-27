@@ -336,3 +336,52 @@ def test_running_the_module_is_a_real_entrypoint_and_refuses_without_arguments()
     done = subprocess.run([sys.executable, "-m", "app.rag.evaluation.rag_runner"], capture_output=True, text=True, env=env,
                           cwd=str(Path(__file__).resolve().parents[1]), check=False)
     assert done.returncode == 2 and "--repo-root" in done.stderr, (done.returncode, done.stderr[-300:])
+
+
+def test_corpus_mapping_gets_the_embedding_id_and_never_the_composite_signature(monkeypatch):
+    """``pool.map_documents`` compares ``documents.indexed_embedding_id`` (``<model id>@<revision>``) with its
+    ``embedding_id``. ``corpus_keys`` must pass exactly that value and never ``facts.signature``, the composite
+    ``indexed_signature``. Every collaborator is a fake: no database, provider or embedder is used."""
+    import sys
+    from contextlib import contextmanager
+
+    import sqlalchemy
+
+    import app.rag
+    import app.rag.evaluation
+    from app.core import config
+
+    composite = "COMPOSITE-INDEXED-SIGNATURE"
+    seen = {}
+
+    @contextmanager
+    def read_only_session(engine, *, upload_root):
+        yield SimpleNamespace(document_rows=lambda files: ["row"])
+
+    def map_documents(manifest, documents, **kw):
+        seen.update(kw, manifest=manifest, documents=documents)
+        return SimpleNamespace(key_by_id={7: "k1"})
+
+    fakes = {
+        "corpus_ingest": SimpleNamespace(load_corpus=lambda manifest_path, corpus_dir: SimpleNamespace(
+            files=(SimpleNamespace(corpus_key="k1", filename="f1.txt"),))),
+        "pool": SimpleNamespace(map_documents=map_documents),
+        "pool_db": SimpleNamespace(read_only_session=read_only_session, documents_from_rows=lambda rows: SimpleNamespace(
+            documents=("doc",), signature=composite)),
+    }
+    for package, name in ((app.rag, "corpus_ingest"), (app.rag.evaluation, "pool"), (app.rag.evaluation, "pool_db")):
+        monkeypatch.setitem(sys.modules, f"{package.__name__}.{name}", fakes[name])
+        monkeypatch.setattr(package, name, fakes[name], raising=False)
+    monkeypatch.setattr(config.settings, "database_url", "postgresql://u:p@localhost:5434/scratch_test")
+    monkeypatch.setattr(config.settings, "embedding_model_id", "some/model-id")
+    monkeypatch.setattr(config.settings, "embedding_model_revision", "rev123")
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda target, *a, **k: SimpleNamespace(dispose=lambda: None))
+
+    access = rr.real_deps().open_scratch(args(owner_id=10), SimpleNamespace(), SimpleNamespace())
+    keys = access.corpus_keys(SimpleNamespace(manifest="the-manifest"))
+
+    assert seen["embedding_id"] == "some/model-id@rev123"
+    assert seen["embedding_id"] != composite and composite not in seen["embedding_id"]
+    assert seen["owner_id"] == 10 and seen["manifest"] == "the-manifest" and seen["documents"] == ("doc",)
+    assert seen["expected_filenames"] == {"k1": "f1.txt"}
+    assert keys == {7: "k1"}
