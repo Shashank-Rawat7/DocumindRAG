@@ -4,7 +4,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { askQuestion, getCitationSpan, getConversation, listMessages } from './api'
 import { ApiError } from './apiErrors'
@@ -90,6 +90,24 @@ function serve(id, list) {
   listMessages.mockResolvedValueOnce(list)
 }
 
+// A conversation longer than one load may read (10 requests). To keep the page small, each of the
+// 10 requests gets the same page of 100; the repeats are dropped by id, so 99 messages are shown,
+// the page knows more exist, and the next offset is 990.
+function serveCapped(id, page = messages(1, 100)) {
+  getConversation.mockResolvedValueOnce(meta(id))
+  for (let request = 0; request < 10; request += 1) {
+    listMessages.mockResolvedValueOnce(page)
+  }
+}
+
+// A server holding these messages, answering every request by skip and limit.
+function serveAll(id, all) {
+  getConversation.mockResolvedValue(meta(id))
+  listMessages.mockImplementation((_, skip, limit) => Promise.resolve(all.slice(skip, skip + limit)))
+}
+
+const offsets = () => listMessages.mock.calls.map((call) => call[1])
+
 const roles = () => screen.getAllByText(/^(You|Assistant)$/).map((node) => node.textContent)
 
 describe('the conversation detail page', () => {
@@ -111,14 +129,14 @@ describe('the conversation detail page', () => {
     },
   )
 
-  it('asks for the conversation and its first 51 messages (50 to show and one lookahead)', async () => {
+  it('asks for the conversation and its first 100 messages (99 to show and one lookahead)', async () => {
     serve(12, [])
 
     renderAt('/conversations/12')
     await settle()
 
     expect(getConversation).toHaveBeenCalledWith(12)
-    expect(listMessages).toHaveBeenCalledWith(12, 0, 51)
+    expect(listMessages).toHaveBeenCalledWith(12, 0, 100)
   })
 
   it('shows the heading and the times of the conversation', async () => {
@@ -208,61 +226,66 @@ describe('the conversation detail page', () => {
     expect(screen.queryByRole('list', { name: 'Sources' })).not.toBeInTheDocument()
   })
 
-  it('51 received: shows 50 and offers "Load more messages"', async () => {
-    serve(12, messages(1, 51))
+  it('more than 10 requests hold: shows what was read, says so, and offers "Load more messages"', async () => {
+    serveCapped(12)
 
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
-    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(50)
-    expect(screen.queryByText('message 51')).not.toBeInTheDocument()
+    expect(listMessages).toHaveBeenCalledTimes(10)
+    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(99)
+    expect(screen.queryByText('message 100')).not.toBeInTheDocument()
+    expect(
+      screen.getByText('Showing the first 99 messages. Newer messages are not loaded yet.'),
+    ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Load more messages' })).toBeEnabled()
   })
 
-  it('"Load more messages" asks from offset 50 and appends', async () => {
-    serve(12, messages(1, 51))
+  it('"Load more messages" asks from offset 990 and appends', async () => {
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
-    listMessages.mockResolvedValueOnce(messages(51, 60))
+    listMessages.mockResolvedValueOnce(messages(100, 109))
     fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
-    await screen.findByText('message 60')
+    await screen.findByText('message 109')
 
-    expect(listMessages).toHaveBeenLastCalledWith(12, 50, 51)
-    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(60)
+    expect(listMessages).toHaveBeenLastCalledWith(12, 990, 100)
+    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(109)
     expect(screen.queryByRole('button', { name: 'Load more messages' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/Newer messages are not loaded yet/)).not.toBeInTheDocument()
   })
 
   it('"Load more messages" brings in answers whose citations are marked too', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
     listMessages.mockResolvedValueOnce([
-      message(51),
-      message(52, { content: 'late answer [2]', citations: [citation(1, 2)] }),
+      message(100),
+      message(101, { role: 'assistant', content: 'late answer [2]', citations: [citation(1, 2)] }),
     ])
     fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
-    await screen.findByText('message 51')
+    await screen.findByText('message 100')
 
     const mark = document.querySelector('[data-citation-marker="2"]')
     expect(mark.closest('p').textContent).toBe('late answer [2]')
     expect(mark.dataset.citationOrdinal).toBe('1')
     expect(screen.getAllByRole('list', { name: 'Sources' })).toHaveLength(1)
-    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(51)
+    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(100)
   })
 
   it('the lookahead message of the first page is shown, once, after "Load more messages"', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
-    expect(screen.queryByText('message 51')).not.toBeInTheDocument()
+    expect(screen.queryByText('message 100')).not.toBeInTheDocument()
 
-    listMessages.mockResolvedValueOnce(messages(51, 52))
+    listMessages.mockResolvedValueOnce(messages(100, 101))
     fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
 
-    expect(await screen.findByText('message 51')).toBeInTheDocument()
-    expect(screen.getAllByText('message 51')).toHaveLength(1)
+    expect(await screen.findByText('message 100')).toBeInTheDocument()
+    expect(screen.getAllByText('message 100')).toHaveLength(1)
   })
 
   it('a missing or foreign conversation (404 on the conversation) shows "not found"', async () => {
@@ -292,7 +315,7 @@ describe('the conversation detail page', () => {
   })
 
   it('a 404 on a later page (the conversation was deleted meanwhile) replaces the page with "not found"', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
@@ -319,7 +342,7 @@ describe('the conversation detail page', () => {
   })
 
   it('a failed "Load more messages" keeps the messages and shows the error', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
@@ -327,7 +350,7 @@ describe('the conversation detail page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
 
     expect(await screen.findByText('Unable to connect to the server.')).toBeInTheDocument()
-    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(50)
+    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(99)
     expect(screen.getByRole('button', { name: 'Load more messages' })).toBeEnabled()
   })
 
@@ -343,7 +366,7 @@ describe('the conversation detail page', () => {
   })
 
   it('a cancelled "Load more messages" shows no error and keeps the messages', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
 
@@ -352,7 +375,7 @@ describe('the conversation detail page', () => {
     await settle()
 
     expect(screen.queryByText('Request cancelled.')).not.toBeInTheDocument()
-    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(50)
+    expect(screen.getAllByText(/^message \d+$/)).toHaveLength(99)
     expect(screen.getByRole('button', { name: 'Load more messages' })).toBeEnabled()
   })
 
@@ -384,7 +407,7 @@ describe('the conversation detail page', () => {
     expect(await screen.findByText('text of 13')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Conversation #13' })).toBeInTheDocument()
     expect(getConversation).toHaveBeenLastCalledWith(13)
-    expect(listMessages).toHaveBeenLastCalledWith(13, 0, 51)
+    expect(listMessages).toHaveBeenLastCalledWith(13, 0, 100)
   })
 
   it('a late answer for conversation 12 never replaces what is shown for 13', async () => {
@@ -408,7 +431,7 @@ describe('the conversation detail page', () => {
   })
 
   it('an older "Load more messages" answer that arrives after Reload is ignored', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
     const olderMore = deferred()
@@ -419,15 +442,15 @@ describe('the conversation detail page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
     await screen.findByText('fresh 2')
     await act(async () => {
-      olderMore.resolve(messages(51, 60))
+      olderMore.resolve(messages(100, 109))
     })
 
     expect(screen.getAllByText(/^fresh \d$/)).toHaveLength(2)
-    expect(screen.queryByText('message 60')).not.toBeInTheDocument()
+    expect(screen.queryByText('message 109')).not.toBeInTheDocument()
   })
 
   it('a second click on "Load more messages" before the answer starts no second request', async () => {
-    serve(12, messages(1, 51))
+    serveCapped(12)
     renderAt('/conversations/12')
     await screen.findByText('message 1')
     const pending = deferred()
@@ -437,11 +460,11 @@ describe('the conversation detail page', () => {
     fireEvent.click(button)
     fireEvent.click(button)
 
-    expect(listMessages).toHaveBeenCalledTimes(2) // the first page and one "load more"
+    expect(listMessages).toHaveBeenCalledTimes(11) // the first load (10) and one "load more"
     await act(async () => {
       pending.resolve([])
     })
-    expect(listMessages).toHaveBeenCalledTimes(2)
+    expect(listMessages).toHaveBeenCalledTimes(11)
   })
 
   it('has a link back to the list', async () => {
@@ -706,7 +729,7 @@ describe('asking a question on the detail page', () => {
   })
 
   it('loads the stored messages again when the page does not show the end of the conversation', async () => {
-    serve(12, messages(1, 51)) // 51 received: 50 shown and a next page
+    serveCapped(12) // more than one load reads: the end is not on screen
     vi.mocked(askQuestion).mockResolvedValueOnce(answered(103, 'question 103', 'answer 104'))
     renderAt('/conversations/12')
     await settle()
@@ -715,8 +738,8 @@ describe('asking a question on the detail page', () => {
 
     await askQuestionOnPage('question 103')
 
-    expect(listMessages).toHaveBeenCalledTimes(2)
-    expect(listMessages).toHaveBeenLastCalledWith(12, 0, 51)
+    expect(listMessages).toHaveBeenCalledTimes(11)
+    expect(listMessages).toHaveBeenLastCalledWith(12, 0, 100)
     expect(screen.getByText('fresh 3')).toBeInTheDocument()
     expect(screen.queryByText('question 103')).not.toBeInTheDocument()
   })
@@ -859,6 +882,14 @@ describe('reading the source of a citation on the detail page', () => {
 
   async function openPage(list = withAnswer()) {
     serve(12, list)
+    const view = renderAt('/conversations/12')
+    await screen.findByRole('heading', { name: 'Conversation #12' })
+    return view
+  }
+
+  // The same, for a conversation with more than one load can read (see serveCapped).
+  async function openCappedPage(page) {
+    serveCapped(12, page)
     const view = renderAt('/conversations/12')
     await screen.findByRole('heading', { name: 'Conversation #12' })
     return view
@@ -1367,7 +1398,7 @@ describe('reading the source of a citation on the detail page', () => {
       const pending = deferred()
       vi.mocked(getCitationSpan).mockReturnValueOnce(pending.promise)
       const first = [message(1, { content: 'a question' }), message(2, { content: TEXT, citations: CITATIONS })]
-      const { container } = await openPage([...first, ...messages(3, 51)])
+      const { container } = await openCappedPage([...first, ...messages(3, 100)])
       fireEvent.click(markers(container, 2)[0])
       await settle()
       expect(signalOf(0).aborted).toBe(false)
@@ -1394,7 +1425,7 @@ describe('reading the source of a citation on the detail page', () => {
     it('another failure of "Load more messages" (not a 404) keeps the open source', async () => {
       vi.mocked(getCitationSpan).mockResolvedValueOnce(span(1, 2))
       const first = [message(1, { content: 'a question' }), message(2, { content: TEXT, citations: CITATIONS })]
-      const { container } = await openPage([...first, ...messages(3, 51)])
+      const { container } = await openCappedPage([...first, ...messages(3, 100)])
       fireEvent.click(markers(container, 2)[0])
       await settle()
 
@@ -1450,15 +1481,15 @@ describe('reading the source of a citation on the detail page', () => {
     it('"Load more messages" keeps the open source', async () => {
       vi.mocked(getCitationSpan).mockResolvedValueOnce(span(1, 2))
       const first = [message(1, { content: 'a question' }), message(2, { content: TEXT, citations: CITATIONS })]
-      const { container } = await openPage([...first, ...messages(3, 51)])
+      const { container } = await openCappedPage([...first, ...messages(3, 100)])
       fireEvent.click(markers(container, 2)[0])
       await settle()
 
-      listMessages.mockResolvedValueOnce(messages(51, 60))
+      listMessages.mockResolvedValueOnce(messages(100, 109))
       fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
       await settle()
 
-      expect(screen.getByText('message 60')).toBeInTheDocument()
+      expect(screen.getByText('message 109')).toBeInTheDocument()
       expect(screen.getByText('passage of ordinal 1')).toBeInTheDocument()
       expect(getCitationSpan).toHaveBeenCalledTimes(1)
     })
@@ -1473,5 +1504,774 @@ describe('reading the source of a citation on the detail page', () => {
       expect(screen.queryByRole('button', { name: /show source/i })).not.toBeInTheDocument()
       expect(getCitationSpan).not.toHaveBeenCalled()
     })
+  })
+})
+
+// Opening a conversation reads its history page by page (loadMessageHistory).
+describe('the conversation detail page with a long history', () => {
+  beforeEach(() => {
+    vi.mocked(getConversation).mockReset()
+    vi.mocked(listMessages).mockReset()
+    vi.mocked(askQuestion).mockReset()
+    vi.mocked(getCitationSpan).mockReset()
+    sessionStorage.clear()
+    // The question box keeps its draft for the owner named in the token.
+    setToken(`header.${btoa(JSON.stringify({ sub: 'reader@example.com' }))}.signature`)
+  })
+
+  const shown = () =>
+    screen.queryAllByText(/^(message|question|answer) \d+$/).map((node) => node.textContent)
+
+  const pair = (userId) => ({
+    status: 'answered',
+    replayed: false,
+    conversation_id: 12,
+    user_message: message(userId, { content: `question ${userId}` }),
+    assistant_message: message(userId + 1, { content: `answer ${userId + 1}` }),
+  })
+
+  async function ask(text) {
+    fireEvent.change(screen.getByLabelText('Your question'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+    await settle()
+  }
+
+  const reload = () => fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+
+  it('reads every page and shows the whole conversation, oldest first', async () => {
+    serveAll(12, messages(1, 250))
+
+    renderAt('/conversations/12')
+    await settle()
+
+    expect(offsets()).toEqual([0, 99, 198])
+    expect(shown()).toEqual(messages(1, 250).map((item) => item.content))
+    expect(screen.queryByRole('button', { name: 'Load more messages' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/Newer messages are not loaded yet/)).not.toBeInTheDocument()
+    expect(getConversation).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows nothing of the history until the last page has arrived', async () => {
+    const second = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockReturnValueOnce(second.promise)
+    renderAt('/conversations/12')
+    await settle()
+
+    expect(screen.getByText('Loading conversation...')).toBeInTheDocument()
+    expect(shown()).toEqual([])
+
+    await act(async () => {
+      second.resolve(messages(100, 120))
+    })
+
+    expect(shown()).toHaveLength(120)
+  })
+
+  it('a failed later page shows the error and none of the history; Reload starts from the beginning', async () => {
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockRejectedValueOnce(network())
+    renderAt('/conversations/12')
+    await settle()
+
+    expect(screen.getByText('Unable to connect to the server.')).toBeInTheDocument()
+    expect(shown()).toEqual([])
+    expect(screen.queryByRole('button', { name: 'Load more messages' })).not.toBeInTheDocument()
+
+    serveAll(12, messages(1, 120))
+    reload()
+    await settle()
+
+    expect(offsets()).toEqual([0, 99, 0, 99])
+    expect(shown()).toHaveLength(120)
+  })
+
+  it('a 404 on a later page of the first load shows "not found"', async () => {
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockRejectedValueOnce(notFound())
+
+    renderAt('/conversations/12')
+    await settle()
+
+    expect(screen.getByRole('heading', { name: 'Conversation not found' })).toBeInTheDocument()
+    expect(shown()).toEqual([])
+  })
+
+  it('a cancelled later page shows no error and no partial history', async () => {
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockRejectedValueOnce(aborted())
+
+    renderAt('/conversations/12')
+    await settle()
+
+    expect(screen.queryByText('Request cancelled.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload' })).not.toBeInTheDocument()
+    expect(shown()).toEqual([])
+  })
+
+  it('a citation on a later page is kept and opens its source', async () => {
+    const all = [
+      ...messages(1, 149),
+      message(150, { content: 'late answer [1]', citations: [citation(1, 1)] }),
+    ]
+    serveAll(12, all)
+    getCitationSpan.mockReturnValueOnce(new Promise(() => {}))
+    renderAt('/conversations/12')
+    await settle()
+
+    fireEvent.click(document.querySelector('button[data-citation-marker]'))
+
+    expect(getCitationSpan.mock.calls[0].slice(0, 3)).toEqual([12, 150, 1])
+  })
+
+  it('an answer in a conversation longer than one page is appended and stays on screen', async () => {
+    serveAll(12, messages(1, 150))
+    askQuestion.mockResolvedValueOnce(pair(151))
+    renderAt('/conversations/12')
+    await settle()
+
+    await ask('question 151')
+
+    expect(shown().slice(-3)).toEqual(['message 150', 'question 151', 'answer 152'])
+    expect(listMessages).toHaveBeenCalledTimes(2) // the first load only: nothing was reloaded
+  })
+
+  it('leaving for another conversation stops the old history and shows nothing of it', async () => {
+    const second = deferred()
+    getConversation.mockImplementation((id) => Promise.resolve(meta(id)))
+    listMessages.mockImplementation((id, skip) => {
+      if (id === 13) {
+        return Promise.resolve([message(1, { content: 'text of 13' })])
+      }
+
+      return skip === 0 ? Promise.resolve(messages(1, 100)) : second.promise
+    })
+    renderAt('/conversations/12')
+    await settle()
+
+    fireEvent.click(screen.getByRole('link', { name: 'go to 13' }))
+    await settle()
+    await act(async () => {
+      second.resolve(messages(100, 199)) // a full page: a live load would ask for a third
+    })
+
+    expect(listMessages.mock.calls.filter(([id]) => id === 12)).toHaveLength(2)
+    expect(screen.getByText('text of 13')).toBeInTheDocument()
+    expect(shown()).toEqual([])
+  })
+
+  it('leaving the page during a reload stops asking for pages', async () => {
+    serve(12, messages(1, 2))
+    const view = renderAt('/conversations/12')
+    await settle()
+    const first = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockReturnValueOnce(first.promise)
+    reload()
+
+    view.unmount()
+    await act(async () => {
+      first.resolve(messages(1, 100))
+    })
+
+    expect(listMessages).toHaveBeenCalledTimes(2)
+  })
+
+  it('a newer reload replaces an older one, which asks for no further page', async () => {
+    serve(12, messages(1, 2))
+    const answer = deferred()
+    askQuestion.mockReturnValueOnce(answer.promise)
+    renderAt('/conversations/12')
+    await settle()
+    await ask('question 3')
+    const older = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockReturnValueOnce(older.promise)
+    reload()
+
+    // The answer arrives while the page is reloading, so the page loads the history again.
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 4))
+    await act(async () => {
+      answer.resolve(pair(3))
+    })
+    await act(async () => {
+      older.resolve(messages(1, 100))
+    })
+
+    expect(listMessages).toHaveBeenCalledTimes(3)
+    expect(shown()).toEqual(['message 1', 'message 2', 'message 3', 'message 4'])
+  })
+
+  it('a reload that finishes after the conversation turned out to be gone does not bring it back', async () => {
+    serve(12, messages(1, 2))
+    const answer = deferred()
+    askQuestion.mockReturnValueOnce(answer.promise)
+    renderAt('/conversations/12')
+    await settle()
+    await ask('question 3')
+    const late = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockReturnValueOnce(late.promise)
+    reload()
+
+    await act(async () => {
+      answer.reject(new ApiError('Not found', 404, { kind: 'not_found', detail: 'Not found' }))
+    })
+    await act(async () => {
+      late.resolve(messages(1, 100))
+    })
+
+    expect(screen.getByRole('heading', { name: 'Conversation not found' })).toBeInTheDocument()
+    expect(listMessages).toHaveBeenCalledTimes(2)
+    expect(shown()).toEqual([])
+  })
+
+  it('after a reload, another conversation still loads, and a late answer for the first stays out', async () => {
+    const titled = (id, text) => [message(1, { content: `${text} of ${id}` })]
+    serve(12, titled(12, 'first load'))
+    renderAt('/conversations/12')
+    await settle()
+    serve(12, titled(12, 'reloaded text'))
+    reload()
+    await settle()
+    expect(screen.getByText('reloaded text of 12')).toBeInTheDocument()
+    // A second reload of 12 is still on its way when the user leaves.
+    const late = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockReturnValueOnce(late.promise)
+    reload()
+
+    const later = '2026-02-02T12:00:00Z'
+    getConversation.mockResolvedValueOnce({ ...meta(13), created_at: later, updated_at: later })
+    listMessages.mockResolvedValueOnce(titled(13, 'text'))
+    fireEvent.click(screen.getByRole('link', { name: 'go to 13' }))
+    await settle()
+    await act(async () => {
+      late.resolve(titled(12, 'late text'))
+    })
+
+    expect(getConversation).toHaveBeenLastCalledWith(13)
+    expect(listMessages).toHaveBeenLastCalledWith(13, 0, 100)
+    expect(screen.getByRole('heading', { name: 'Conversation #13' })).toBeInTheDocument()
+    const when = new Date(later).toLocaleString()
+    expect(screen.getByText(`Started ${when}, updated ${when}`)).toBeInTheDocument()
+    expect(screen.getByText('text of 13')).toBeInTheDocument()
+    expect(screen.queryByText(/of 12$/)).not.toBeInTheDocument()
+  })
+
+  it('under StrictMode only the live run reads further pages', async () => {
+    serveAll(12, messages(1, 150))
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/conversations/12']}>
+          <Routes>
+            <Route path="/conversations/:conversationId" element={<ConversationDetail />} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    )
+    await settle()
+
+    expect(offsets()).toEqual([0, 0, 99])
+    expect(shown()).toHaveLength(150)
+  })
+})
+
+// Shared by the two blocks below: reloading without losing the page, and scrolling.
+const resetPage = () => {
+  vi.mocked(getConversation).mockReset()
+  vi.mocked(listMessages).mockReset()
+  vi.mocked(askQuestion).mockReset()
+  vi.mocked(getCitationSpan).mockReset()
+  sessionStorage.clear()
+  setToken(`header.${btoa(JSON.stringify({ sub: 'reader@example.com' }))}.signature`)
+}
+// What the thread shows (the question box, which can hold the same text, is left out).
+const storedTexts = () =>
+  screen
+    .queryAllByText(/^(message|question|answer) \d+$/, { ignore: 'textarea' })
+    .map((node) => node.textContent)
+const contentsOf = (list) => list.map((item) => item.content)
+const pressReload = () => fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+const questionBox = () => screen.getByLabelText('Your question')
+const pendingBlock = () => document.querySelector('[data-pending-question]')
+const storedPair = (userId, question = `question ${userId}`) => ({
+  status: 'answered',
+  replayed: false,
+  conversation_id: 12,
+  user_message: message(userId, { content: question }),
+  assistant_message: message(userId + 1, { content: `answer ${userId + 1}` }),
+})
+const withPair = (list, response) => [...list, response.user_message, response.assistant_message]
+
+async function send(text) {
+  fireEvent.change(questionBox(), { target: { value: text } })
+  fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+  await settle()
+}
+
+async function open(list) {
+  serve(12, list)
+  const view = renderAt('/conversations/12')
+  await settle()
+  return view
+}
+
+// The next load of conversation 12, answered only when the test says so.
+function holdNextLoad() {
+  const list = deferred()
+  getConversation.mockResolvedValueOnce(meta(12))
+  listMessages.mockReturnValueOnce(list.promise)
+  return list
+}
+
+describe('reloading the detail page without losing what it shows', () => {
+  beforeEach(resetPage)
+
+  it('keeps the messages and the question box until the new history has arrived', async () => {
+    await open(messages(1, 2))
+    fireEvent.change(questionBox(), { target: { value: 'half typed' } })
+    const next = holdNextLoad()
+
+    pressReload()
+    await settle()
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 2)))
+    expect(screen.getByRole('heading', { name: 'Conversation #12' })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Reloading the conversation...')
+    expect(screen.queryByText('Loading conversation...')).not.toBeInTheDocument()
+    expect(screen.queryByText('No messages yet.')).not.toBeInTheDocument()
+    expect(questionBox()).toBeVisible()
+    expect(questionBox()).toHaveValue('half typed')
+
+    await act(async () => next.resolve(messages(1, 4)))
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 4)))
+    expect(screen.queryByText('Reloading the conversation...')).not.toBeInTheDocument()
+  })
+
+  it('keeps the messages when the reload fails, says so, and a later reload clears the message', async () => {
+    await open(messages(1, 2))
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockRejectedValueOnce(network())
+
+    pressReload()
+    await settle()
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 2)))
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Could not reload the conversation. Unable to connect to the server. The messages shown may be out of date.',
+    )
+    expect(questionBox()).toBeVisible()
+
+    serve(12, messages(1, 4))
+    pressReload()
+    await settle()
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 4)))
+  })
+
+  it('keeps the messages when only the conversation details fail to reload', async () => {
+    await open(messages(1, 2))
+    getConversation.mockRejectedValueOnce(network())
+    listMessages.mockResolvedValueOnce(messages(1, 4))
+
+    pressReload()
+    await settle()
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 2)))
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not reload the conversation.')
+  })
+
+  it('keeps the whole old history when a later page of the reload fails', async () => {
+    serveAll(12, messages(1, 150))
+    renderAt('/conversations/12')
+    await settle()
+    listMessages.mockReset()
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockRejectedValueOnce(network())
+
+    pressReload()
+    await settle()
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 150)))
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not reload the conversation.')
+  })
+
+  it('replaces the page with "not found" and closes the open source when the conversation is gone', async () => {
+    getCitationSpan.mockReturnValueOnce(deferred().promise)
+    await open([message(2, { content: 'cited [1]', citations: [citation(1, 1)] })])
+    const next = deferred()
+    getConversation.mockReturnValueOnce(next.promise)
+    listMessages.mockResolvedValueOnce([])
+
+    pressReload()
+    // A source opened while the old messages are still on screen.
+    fireEvent.click(document.querySelector('button[data-citation-source-ordinal="1"]'))
+    await settle()
+    const { signal } = vi.mocked(getCitationSpan).mock.calls[0][3]
+    expect(signal.aborted).toBe(false)
+
+    await act(async () => next.reject(notFound()))
+
+    expect(screen.getByRole('heading', { name: 'Conversation not found' })).toBeInTheDocument()
+    expect(signal.aborted).toBe(true)
+  })
+
+  it('keeps the messages and shows no error when the reload is cancelled', async () => {
+    await open(messages(1, 2))
+    getConversation.mockRejectedValueOnce(aborted())
+    listMessages.mockRejectedValueOnce(aborted())
+
+    pressReload()
+    await settle()
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 2)))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('Reloading the conversation...')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['answers', (older) => older.resolve(messages(1, 3))],
+    ['fails', (older) => older.reject(network())],
+  ])('ignores an older reload that %s after a newer one has finished', async (_, finishOlder) => {
+    await open(messages(1, 2))
+    const older = holdNextLoad()
+    pressReload()
+    await settle()
+    serve(12, messages(1, 4))
+    pressReload()
+    await settle()
+
+    await act(async () => finishOlder(older))
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 4)))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('disables "Load more" while reloading, ignores its older answer, and enables it after a failure', async () => {
+    serveCapped(12)
+    renderAt('/conversations/12')
+    await settle()
+    const more = deferred()
+    listMessages.mockReturnValueOnce(more.promise)
+    fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
+    const next = holdNextLoad()
+
+    pressReload()
+    await settle()
+    expect(screen.getByRole('button', { name: 'Load more messages' })).toBeDisabled()
+
+    await act(async () => {
+      more.resolve(messages(991, 992))
+      next.reject(network())
+    })
+
+    expect(storedTexts()).toEqual(contentsOf(messages(1, 99)))
+    expect(screen.getByRole('button', { name: 'Load more messages' })).toBeEnabled()
+  })
+
+  it('does not lose an answer that arrives while an older reload is still on its way', async () => {
+    await open(messages(1, 2))
+    const response = storedPair(3)
+    const answer = deferred()
+    askQuestion.mockReturnValueOnce(answer.promise)
+    await send('question 3')
+    const stale = holdNextLoad()
+    pressReload()
+    await settle()
+    const fresh = holdNextLoad()
+
+    await act(async () => answer.resolve(response))
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+
+    // The reload that read the messages before the answer was stored must not remove it.
+    await act(async () => stale.resolve(messages(1, 2)))
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+    expect(screen.getByRole('status')).toHaveTextContent('Reloading the conversation...')
+
+    await act(async () => fresh.resolve(withPair(messages(1, 2), response)))
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+    expect(screen.queryByText('Reloading the conversation...')).not.toBeInTheDocument()
+    expect(getConversation).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('a question that is waiting for its answer', () => {
+  beforeEach(resetPage)
+
+  async function askAndWait(list, text) {
+    await open(list)
+    const answer = deferred()
+    askQuestion.mockReturnValueOnce(answer.promise)
+    await send(text)
+    return answer
+  }
+
+  it('is shown after the messages while it waits, and once when it is answered', async () => {
+    const answer = await askAndWait(messages(1, 2), 'question 3')
+
+    expect(pendingBlock()).toHaveTextContent('Waiting for an answer')
+    expect(pendingBlock()).toHaveTextContent('question 3')
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3'])
+
+    await act(async () => answer.resolve(storedPair(3)))
+
+    expect(pendingBlock()).toBeNull()
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+    expect(listMessages).toHaveBeenCalledTimes(1)
+  })
+
+  it('takes the place of "No messages yet."', async () => {
+    await askAndWait([], 'question 1')
+
+    expect(pendingBlock()).not.toBeNull()
+    expect(screen.queryByText('No messages yet.')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['fails', (answer) => answer.reject(network())],
+    [
+      'has no answer',
+      (answer) =>
+        answer.resolve({ status: 'no_answer', replayed: false, conversation_id: 12, detail: 'Nothing found' }),
+    ],
+  ])('leaves the messages when the request %s, and the text stays in the box', async (_, finish) => {
+    const answer = await askAndWait(messages(1, 2), 'question 3')
+
+    await act(async () => finish(answer))
+
+    expect(pendingBlock()).toBeNull()
+    expect(questionBox()).toHaveValue('question 3')
+    expect(askQuestion).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays, exactly once, through a reload that does not have it yet', async () => {
+    const answer = await askAndWait(messages(1, 2), 'question 3')
+    const next = holdNextLoad()
+
+    pressReload()
+    await settle()
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3'])
+
+    await act(async () => next.resolve(messages(1, 2)))
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3'])
+    expect(pendingBlock()).not.toBeNull()
+    expect(questionBox()).toHaveValue('question 3')
+    expect(askQuestion).toHaveBeenCalledTimes(1)
+
+    await act(async () => answer.resolve(storedPair(3)))
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+  })
+
+  it('stays when the reload fails', async () => {
+    await askAndWait(messages(1, 2), 'question 3')
+    getConversation.mockRejectedValueOnce(network())
+    listMessages.mockRejectedValueOnce(network())
+
+    pressReload()
+    await settle()
+
+    expect(pendingBlock()).toHaveTextContent('question 3')
+  })
+
+  it('is not shown twice when a reload brings it, with its answer, before the response', async () => {
+    const response = storedPair(3)
+    const answer = await askAndWait(messages(1, 2), 'question 3')
+    serve(12, withPair(messages(1, 2), response))
+
+    pressReload()
+    await settle()
+
+    expect(pendingBlock()).toBeNull()
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+
+    await act(async () => answer.resolve(response))
+
+    expect(storedTexts()).toEqual(['message 1', 'message 2', 'question 3', 'answer 4'])
+    expect(listMessages).toHaveBeenCalledTimes(2)
+  })
+
+  it('is shown although the same text was asked earlier, also after a reload', async () => {
+    const earlier = [message(1, { content: 'question 7' }), message(2)]
+    await askAndWait(earlier, 'question 7')
+    expect(pendingBlock()).not.toBeNull()
+
+    serve(12, earlier)
+    pressReload()
+    await settle()
+
+    expect(pendingBlock()).not.toBeNull()
+    expect(storedTexts()).toEqual(['question 7', 'message 2', 'question 7'])
+  })
+
+  it('does not follow the reader to another conversation', async () => {
+    const answer = await askAndWait(messages(1, 2), 'question 3')
+    serve(13, [message(5)])
+
+    fireEvent.click(screen.getByRole('link', { name: 'go to 13' }))
+    await settle()
+    await act(async () => answer.resolve(storedPair(3)))
+
+    expect(pendingBlock()).toBeNull()
+    expect(storedTexts()).toEqual(['message 5'])
+  })
+})
+
+describe('scrolling to the newest message', () => {
+  // jsdom neither lays out nor scrolls: where the end of the messages is on screen is set by each
+  // test, and scrollIntoView is replaced to see when the page moves.
+  let endTop
+  let scroll
+
+  beforeEach(() => {
+    resetPage()
+    endTop = 0
+    scroll = vi.fn()
+    Element.prototype.scrollIntoView = scroll
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(() => ({ top: endTop }))
+  })
+
+  afterEach(() => {
+    delete Element.prototype.scrollIntoView
+    vi.restoreAllMocks()
+  })
+
+  const FAR_BELOW = 100000 // the reader is far above the end of the messages
+
+  it('moves to the bottom of the page once, only when the whole history has arrived', async () => {
+    const second = deferred()
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockResolvedValueOnce(messages(1, 100)).mockReturnValueOnce(second.promise)
+    // Where the end is does not matter for the first display.
+    endTop = FAR_BELOW
+    const { container } = renderAt('/conversations/12')
+    await settle()
+    expect(scroll).not.toHaveBeenCalled()
+
+    await act(async () => second.resolve(messages(100, 120)))
+
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll).toHaveBeenCalledWith({ block: 'end' })
+    const page = container.querySelector('nav').nextElementSibling
+    expect(scroll.mock.contexts[0]).toBe(page.lastElementChild)
+  })
+
+  it('moves once under StrictMode', async () => {
+    getConversation.mockResolvedValue(meta(12))
+    listMessages.mockResolvedValue(messages(1, 2))
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/conversations/12']}>
+          <Routes>
+            <Route path="/conversations/:conversationId" element={<ConversationDetail />} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    )
+    await settle()
+
+    expect(scroll).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves again for the next conversation that is opened', async () => {
+    await open(messages(1, 2))
+    serve(13, [message(5)])
+    scroll.mockClear()
+
+    fireEvent.click(screen.getByRole('link', { name: 'go to 13' }))
+    await settle()
+
+    expect(scroll).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves to a question when it is sent, even from further up', async () => {
+    await open(messages(1, 2))
+    askQuestion.mockReturnValueOnce(deferred().promise)
+    scroll.mockClear()
+    endTop = FAR_BELOW
+
+    await send('question 3')
+
+    expect(scroll).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['follows the answer when the reader is at the end', 0, 1],
+    ['follows it at the edge of the allowed distance', window.innerHeight + 120, 1],
+    ['stays one pixel beyond that distance', window.innerHeight + 121, 0],
+    ['stays when the reader has scrolled up to read', FAR_BELOW, 0],
+    ['follows when the reader is below the messages, at the question box', -500, 1],
+  ])('%s', async (_, top, moves) => {
+    await open(messages(1, 2))
+    const answer = deferred()
+    askQuestion.mockReturnValueOnce(answer.promise)
+    await send('question 3')
+    scroll.mockClear()
+    endTop = top
+
+    await act(async () => answer.resolve(storedPair(3)))
+
+    expect(storedTexts()).toContain('answer 4')
+    expect(scroll).toHaveBeenCalledTimes(moves)
+  })
+
+  it.each([
+    ['does not move after a reload when the reader scrolled up while it was loading', 0, FAR_BELOW, 0],
+    ['moves after a reload when the reader came back down while it was loading', FAR_BELOW, 0, 1],
+    ['moves after a reload when the reader stayed at the end', 0, 0, 1],
+  ])('%s', async (_, atClick, atArrival, moves) => {
+    await open(messages(1, 2))
+    const next = holdNextLoad()
+    scroll.mockClear()
+    endTop = atClick
+    pressReload()
+    await settle()
+    expect(scroll).not.toHaveBeenCalled()
+    endTop = atArrival
+
+    await act(async () => next.resolve(messages(1, 4)))
+
+    expect(scroll).toHaveBeenCalledTimes(moves)
+  })
+
+  it('does not move when a reload fails', async () => {
+    await open(messages(1, 2))
+    getConversation.mockResolvedValueOnce(meta(12))
+    listMessages.mockRejectedValueOnce(network())
+    scroll.mockClear()
+
+    pressReload()
+    await settle()
+
+    expect(scroll).not.toHaveBeenCalled()
+  })
+
+  it('does not move for "Load more messages"', async () => {
+    serveCapped(12)
+    renderAt('/conversations/12')
+    await settle()
+    listMessages.mockResolvedValueOnce(messages(991, 992))
+    scroll.mockClear()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more messages' }))
+    await settle()
+
+    expect(storedTexts()).toContain('message 992')
+    expect(scroll).not.toHaveBeenCalled()
+  })
+
+  it('does not move when a source is opened', async () => {
+    getCitationSpan.mockReturnValueOnce(deferred().promise)
+    await open([message(2, { content: 'cited [1]', citations: [citation(1, 1)] })])
+    scroll.mockClear()
+
+    fireEvent.click(document.querySelector('button[data-citation-source-ordinal="1"]'))
+    await settle()
+
+    expect(scroll).not.toHaveBeenCalled()
   })
 })

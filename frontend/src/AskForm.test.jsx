@@ -1856,3 +1856,66 @@ describe('the request is saved before it is sent', () => {
     })
   })
 })
+
+describe('telling the page about a question that is waiting', () => {
+  beforeEach(() => {
+    vi.mocked(askQuestion).mockReset()
+    sessionStorage.clear()
+    setToken(tokenFor('a@example.com'))
+  })
+
+  const sendText = async (text) => {
+    fireEvent.change(screen.getByLabelText('Your question'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+    await settle()
+  }
+
+  it('reports the question as sent, then null before the answer is handed over', async () => {
+    const answer = deferred()
+    vi.mocked(askQuestion).mockReturnValueOnce(answer.promise)
+    const events = []
+    renderForm({
+      onPendingChange: (question) => events.push(['pending', question]),
+      onAnswered: () => events.push(['answered']),
+    })
+
+    await sendText('  Q  ')
+    expect(events).toEqual([['pending', 'Q']])
+
+    await act(async () => answer.resolve(ANSWERED))
+    expect(events).toEqual([['pending', 'Q'], ['pending', null], ['answered']])
+  })
+
+  it('reports null when the request fails', async () => {
+    vi.mocked(askQuestion).mockRejectedValueOnce(networkError())
+    const onPendingChange = vi.fn()
+    renderForm({ onPendingChange })
+
+    await sendText('Q')
+
+    expect(onPendingChange.mock.calls).toEqual([['Q'], [null]])
+  })
+
+  it('reports nothing when nothing is sent', async () => {
+    const onPendingChange = vi.fn()
+    renderForm({ onPendingChange })
+
+    await sendText('   ')
+
+    expect(askQuestion).not.toHaveBeenCalled()
+    expect(onPendingChange).not.toHaveBeenCalled()
+  })
+
+  it('reports nothing more once it is gone', async () => {
+    const answer = deferred()
+    vi.mocked(askQuestion).mockReturnValueOnce(answer.promise)
+    const onPendingChange = vi.fn()
+    const { unmount } = renderForm({ onPendingChange })
+    await sendText('Q')
+
+    unmount()
+    await act(async () => answer.resolve(ANSWERED))
+
+    expect(onPendingChange.mock.calls).toEqual([['Q']])
+  })
+})

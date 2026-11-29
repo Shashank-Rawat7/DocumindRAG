@@ -7,6 +7,7 @@ import {
   CONVERSATION_PAGE_SIZE,
   KEY_CONFLICT_MESSAGE,
   MAX_QUESTION_LENGTH,
+  MESSAGE_HISTORY_MAX_REQUESTS,
   MESSAGE_PAGE_SIZE,
   RATE_LIMIT_MESSAGE,
   NEW_ATTEMPT_LABEL,
@@ -24,6 +25,7 @@ import {
   isUnresolvedServerError,
   keepsKeyAfter,
   keyForSubmit,
+  loadMessageHistory,
   newAttemptWarning,
   newIdempotencyKey,
   normalizeQuestion,
@@ -215,12 +217,12 @@ describe('the paged state', () => {
     expect(next.nextOffset).toBe(40) // 20 + 20 shown, not 20 + 19 kept
   })
 
-  it('works the same for messages, with a page size of 50', () => {
-    const state = firstPage(items(1, 51), MESSAGE_PAGE_SIZE)
+  it('works the same for messages, with a page size of 99', () => {
+    const state = firstPage(items(1, 100), MESSAGE_PAGE_SIZE)
 
-    expect(state.items).toHaveLength(50)
+    expect(state.items).toHaveLength(99)
     expect(state.hasMore).toBe(true)
-    expect(state.nextOffset).toBe(50)
+    expect(state.nextOffset).toBe(99)
   })
 
   it('ignores a success from an older generation', () => {
@@ -368,6 +370,158 @@ describe('the paged state', () => {
     expect(received).toEqual(copy)
     expect(more).toEqual(moreCopy)
     expect(first).toEqual(frozen)
+  })
+})
+
+// ---- the message history ----------------------------------------------------------------------
+
+describe('loadMessageHistory', () => {
+  // A server holding `total` messages, answering by skip and limit.
+  const server = (total) => {
+    const all = total === 0 ? [] : items(1, total)
+
+    return vi.fn(async (skip, limit) => all.slice(skip, skip + limit))
+  }
+
+  const offsets = (fetchPage) => fetchPage.mock.calls.map(([skip]) => skip)
+
+  it('asks for 100 messages at a time, at most 10 times', () => {
+    expect(MESSAGE_PAGE_SIZE + 1).toBe(100)
+    expect(MESSAGE_HISTORY_MAX_REQUESTS).toBe(10)
+  })
+
+  it.each([
+    [0, 1],
+    [1, 1],
+    [99, 1],
+    [100, 2],
+    [198, 2],
+    [199, 3],
+    [990, 10],
+  ])('loads all of %i messages, in order, with %i request(s)', async (total, requests) => {
+    const fetchPage = server(total)
+
+    const history = await loadMessageHistory(fetchPage)
+
+    expect(ids(history.items)).toEqual(total === 0 ? [] : ids(items(1, total)))
+    expect(history.hasMore).toBe(false)
+    expect(history.nextOffset).toBe(total)
+    expect(offsets(fetchPage)).toEqual(Array.from({ length: requests }, (_, index) => index * 99))
+    expect(fetchPage.mock.calls.every(([, limit]) => limit === 100)).toBe(true)
+  })
+
+  it.each([991, 2500])('stops after 10 requests with %i messages, and says more exist', async (total) => {
+    const fetchPage = server(total)
+
+    const history = await loadMessageHistory(fetchPage)
+
+    expect(fetchPage).toHaveBeenCalledTimes(10)
+    expect(ids(history.items)).toEqual(ids(items(1, 990)))
+    expect(history.hasMore).toBe(true)
+    expect(history.nextOffset).toBe(990)
+  })
+
+  it('asks for the next page only after the one before it has arrived', async () => {
+    let release
+    const first = new Promise((resolve) => {
+      release = resolve
+    })
+    const fetchPage = vi.fn().mockReturnValueOnce(first).mockResolvedValue([])
+
+    const loading = loadMessageHistory(fetchPage)
+    await Promise.resolve()
+    expect(fetchPage).toHaveBeenCalledTimes(1)
+
+    release(items(1, 100))
+    await loading
+    expect(offsets(fetchPage)).toEqual([0, 99])
+  })
+
+  it('rejects when a later page fails, returns nothing partial, and asks no further', async () => {
+    const failure = new Error('page 2 failed')
+    const fetchPage = vi.fn().mockResolvedValueOnce(items(1, 100)).mockRejectedValueOnce(failure)
+
+    await expect(loadMessageHistory(fetchPage)).rejects.toBe(failure)
+    expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('makes no request when it is obsolete from the start', async () => {
+    const fetchPage = server(5)
+
+    expect(await loadMessageHistory(fetchPage, () => false)).toBeNull()
+    expect(fetchPage).not.toHaveBeenCalled()
+  })
+
+  it('stops asking once it becomes obsolete', async () => {
+    let current = true
+    const fetchPage = vi.fn(async () => {
+      current = false
+      return items(1, 100)
+    })
+
+    expect(await loadMessageHistory(fetchPage, () => current)).toBeNull()
+    expect(fetchPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns nothing when it becomes obsolete during the last request', async () => {
+    let current = true
+    const fetchPage = vi.fn(async () => {
+      current = false
+      return items(1, 5)
+    })
+
+    expect(await loadMessageHistory(fetchPage, () => current)).toBeNull()
+    expect(fetchPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a repeated id once, and still moves the offset by the items shown', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce(items(1, 100))
+      .mockResolvedValueOnce(items(99, 110))
+
+    const history = await loadMessageHistory(fetchPage)
+
+    expect(ids(history.items)).toEqual(ids(items(1, 110)))
+    expect(history.nextOffset).toBe(99 + 12)
+  })
+
+  it('keeps the message and citation objects exactly as received', async () => {
+    const citation = { ordinal: 1, marker: 1 }
+    const later = { id: 500, citations: [citation] }
+    const fetchPage = vi.fn().mockResolvedValueOnce(items(1, 100)).mockResolvedValueOnce([later])
+
+    const history = await loadMessageHistory(fetchPage)
+
+    expect(history.items.at(-1)).toBe(later)
+    expect(history.items.at(-1).citations[0]).toBe(citation)
+  })
+})
+
+describe('pagedReducer: a loaded history', () => {
+  const loaded = {
+    type: 'history_loaded',
+    generation: 0,
+    items: items(1, 3),
+    nextOffset: 3,
+    hasMore: false,
+    meta: { id: 9 },
+  }
+
+  it('shows the assembled history as it is', () => {
+    const state = pagedReducer(createPagedState(0), loaded)
+
+    expect(state.status).toBe('ready')
+    expect(state.items).toBe(loaded.items)
+    expect(state.nextOffset).toBe(3)
+    expect(state.hasMore).toBe(false)
+    expect(state.meta).toEqual({ id: 9 })
+  })
+
+  it('ignores a history of an older generation', () => {
+    const reloaded = pagedReducer(createPagedState(0), { type: 'reload', generation: 1 })
+
+    expect(pagedReducer(reloaded, loaded)).toBe(reloaded)
   })
 })
 
@@ -1412,5 +1566,81 @@ describe('citation span failure messages (describeSpanFailure)', () => {
     })
     expect(keepsKeyAfter({ kind: 'not_found', status: 404 })).toBe(false)
     expect(keepsKeyAfter({ kind: 'rate_limited', status: 429 })).toBe(true)
+  })
+})
+
+describe('pagedReducer: refreshing a page that is shown', () => {
+  const loaded = (generation = 0) => ({
+    type: 'history_loaded',
+    generation,
+    items: items(1, 3),
+    nextOffset: 3,
+    hasMore: true,
+    meta: { id: 12 },
+  })
+  const shown = pagedReducer(createPagedState(0), loaded())
+  const refreshing = pagedReducer(shown, { type: 'refresh', generation: 1 })
+  const failed = (extra) => ({ type: 'failed', generation: 1, message: 'Offline.', ...extra })
+
+  it('keeps what is shown and starts a new generation', () => {
+    expect(refreshing).toMatchObject({ status: 'ready', generation: 1, refreshing: true, refreshError: '' })
+    expect(refreshing.items).toBe(shown.items)
+    expect(refreshing).toMatchObject({ hasMore: true, nextOffset: 3, meta: { id: 12 } })
+  })
+
+  it.each([
+    ['loading', createPagedState(0)],
+    ['error', pagedReducer(createPagedState(0), { type: 'failed', generation: 0, message: 'x' })],
+    ['not_found', pagedReducer(createPagedState(0), { type: 'not_found', generation: 0 })],
+  ])('is an ordinary reload when the page is %s', (_, state) => {
+    expect(pagedReducer(state, { type: 'refresh', generation: 1 })).toEqual(createPagedState(1))
+  })
+
+  it('replaces the items when the new history arrives', () => {
+    const next = pagedReducer(refreshing, { ...loaded(1), items: items(1, 5), hasMore: false })
+
+    expect(ids(next.items)).toEqual([1, 2, 3, 4, 5])
+    expect(next).toMatchObject({ status: 'ready', refreshing: false, refreshError: '', hasMore: false })
+  })
+
+  it('keeps the items when it fails, with the reason', () => {
+    const next = pagedReducer(refreshing, failed())
+
+    expect(next).toMatchObject({ status: 'ready', refreshing: false, refreshError: 'Offline.', error: '' })
+    expect(next.items).toBe(shown.items)
+  })
+
+  it('shows "not found" when the conversation is gone', () => {
+    expect(pagedReducer(refreshing, failed({ notFound: true })).status).toBe('not_found')
+  })
+
+  it('ends quietly when it is cancelled', () => {
+    const next = pagedReducer(refreshing, { type: 'refresh_aborted', generation: 1 })
+
+    expect(next).toMatchObject({ status: 'ready', refreshing: false, refreshError: '' })
+    expect(next.items).toBe(shown.items)
+  })
+
+  it('ignores a cancellation when nothing is being refreshed', () => {
+    expect(pagedReducer(shown, { type: 'refresh_aborted', generation: 0 })).toBe(shown)
+  })
+
+  it('ignores every outcome of an older generation', () => {
+    const newer = pagedReducer(refreshing, { type: 'refresh', generation: 2 })
+
+    for (const action of [loaded(1), failed(), { type: 'refresh_aborted', generation: 1 }]) {
+      expect(pagedReducer(newer, action)).toBe(newer)
+    }
+  })
+
+  it('starts no "load more" while refreshing, and forgets one that was running', () => {
+    expect(pagedReducer(refreshing, { type: 'more_requested', generation: 1 })).toBe(refreshing)
+
+    const asking = pagedReducer(shown, { type: 'more_requested', generation: 0 })
+    expect(pagedReducer(asking, { type: 'refresh', generation: 1 }).loadingMore).toBe(false)
+  })
+
+  it('does not change the reload that the conversation list uses', () => {
+    expect(pagedReducer(shown, { type: 'reload', generation: 1 })).toEqual(createPagedState(1))
   })
 })

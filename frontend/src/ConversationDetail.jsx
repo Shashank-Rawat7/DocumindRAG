@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
 import { getConversation, listMessages } from './api'
@@ -10,6 +10,7 @@ import {
   MESSAGE_PAGE_SIZE,
   createPagedState,
   formatTimestamp,
+  loadMessageHistory,
   pagedReducer,
   parseConversationId,
   reconcileAnswered,
@@ -34,39 +35,67 @@ function isNotFound(error) {
   return error?.kind === 'not_found'
 }
 
-// For a load that belongs to a reload: the generation already makes an older answer harmless.
-const ALWAYS_CURRENT = () => true
+// How far (in pixels) below the window the end of the messages may be for the reader to still
+// count as following the newest ones.
+const FOLLOW_DISTANCE = 120
 
-// `isCurrent` says whether this particular call is still the one that counts. The effect below
-// runs twice in a row under StrictMode (and again if it is ever re-run), and both runs start
-// with the same generation, so the generation alone cannot tell them apart: an older call whose
-// answer arrives last would overwrite the newer one. Each run therefore gets its own flag, which
-// the effect's cleanup turns off.
-async function loadFirstPage(dispatch, generation, conversationId, isCurrent) {
-  // The conversation and its first messages are asked for together. One more message than is
-  // shown tells whether a next page exists. Both requests are waited for to the end, so what the
-  // page shows never depends on which of them failed first.
-  const [conversation, messages] = await Promise.allSettled([
+// False when the reader has scrolled up, away from the end of the messages.
+function isFollowing(endOfMessages) {
+  if (endOfMessages === null) {
+    return true
+  }
+
+  return endOfMessages.getBoundingClientRect().top <= window.innerHeight + FOLLOW_DISTANCE
+}
+
+// Whether the stored messages already hold the question that is waiting for its answer: the server
+// saves a question together with its answer, so a reload can bring both before the response to
+// the request arrives. Only a message newer than those on screen at sending time counts, so
+// asking an earlier question again still shows it as waiting.
+function isStored(messages, pending) {
+  return messages.some(
+    (message) =>
+      message.role === 'user' && message.seq > pending.afterSeq && message.content === pending.question,
+  )
+}
+
+// `isCurrent` says whether this particular call is still the one that counts: once it says no, no
+// further page is requested and nothing is shown. The effect below runs twice in a row under
+// StrictMode (and again if it is ever re-run), and both runs start with the same generation, so
+// the generation alone cannot tell them apart: an older call whose answer arrives last would
+// overwrite the newer one. Each run therefore gets its own flag, which the effect's cleanup
+// turns off.
+// `onLoaded` runs just before a loaded history is shown (while the page still shows what it showed
+// before), and `onNotFound` just before the page learns that the conversation is gone.
+async function loadFirstPage(dispatch, generation, conversationId, isCurrent, { onLoaded, onNotFound }) {
+  // The conversation and its message history are asked for together; the history itself is read
+  // page by page. Both are waited for to the end, so what the page shows never depends on which of
+  // them failed first, and no part of a history is shown before all of it has arrived.
+  const [conversation, history] = await Promise.allSettled([
     getConversation(conversationId),
-    listMessages(conversationId, 0, MESSAGE_PAGE_SIZE + 1),
+    loadMessageHistory(
+      (skip, limit) => listMessages(conversationId, skip, limit),
+      isCurrent,
+    ),
   ])
 
   if (!isCurrent()) {
     return
   }
 
-  if (conversation.status === 'fulfilled' && messages.status === 'fulfilled') {
+  if (conversation.status === 'fulfilled' && history.status === 'fulfilled') {
+    // (history.value is null only for an obsolete load, which has already returned above.)
+    onLoaded()
     dispatch({
-      type: 'first_page_loaded',
+      type: 'history_loaded',
       generation,
-      received: messages.value,
-      pageSize: MESSAGE_PAGE_SIZE,
+      ...history.value,
       meta: conversation.value,
     })
     return
   }
 
-  const errors = [conversation, messages]
+  const errors = [conversation, history]
     .filter((result) => result.status === 'rejected')
     .map((result) => result.reason)
 
@@ -75,12 +104,14 @@ async function loadFirstPage(dispatch, generation, conversationId, isCurrent) {
   const missing = errors.find(isNotFound)
 
   if (missing) {
+    onNotFound()
     dispatch({ type: 'failed', generation, message: missing.message, notFound: true })
     return
   }
 
   // Cancelled on purpose (the session ended): not a failure to show.
   if (errors.some(isAbortError)) {
+    dispatch({ type: 'refresh_aborted', generation })
     return
   }
 
@@ -137,30 +168,91 @@ function ConversationView({ conversationId }) {
     stateRef.current = state
   })
 
+  // The question that was sent and is still waiting for its answer, or null. It is kept apart from
+  // the stored messages, so reloading them cannot lose it.
+  const [pending, setPending] = useState(null)
+
+  // Scrolling. Whoever is about to change the messages decides, while the old ones are still on
+  // screen, whether the page should then move to the newest; the layout effect below does it once.
+  const followRef = useRef(false)
+  const endOfMessagesRef = useRef(null)
+  const bottomRef = useRef(null)
+
+  // For a loaded history: the first one shown is always followed; a reloaded one only if the
+  // reader is at the end of the messages when it arrives.
+  const decideFollow = useCallback(() => {
+    followRef.current =
+      stateRef.current.status !== 'ready' || isFollowing(endOfMessagesRef.current)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (followRef.current && state.status === 'ready') {
+      followRef.current = false
+      // (Optional call: not every environment implements scrolling.)
+      bottomRef.current?.scrollIntoView?.({ block: 'end' })
+    }
+  }, [state.status, state.items, pending])
+
+  // False once the view is gone, so that a load started by a reload stops asking for pages.
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
   useEffect(() => {
     let current = true
+    // The generation this run starts in: a later reload makes this run's load obsolete.
+    const generation = generationRef.current
 
-    loadFirstPage(dispatch, 0, conversationId, () => current)
+    loadFirstPage(
+      dispatch,
+      generation,
+      conversationId,
+      () => current && generationRef.current === generation,
+      { onLoaded: decideFollow, onNotFound: resetCitation },
+    )
 
     return () => {
       // This run is over (the page was left, or React replays the effect): its answer is obsolete.
       current = false
     }
-  }, [conversationId])
+  }, [conversationId, decideFollow, resetCitation])
 
-  const handleReload = () => {
-    // The messages are about to be replaced: whatever source is open (and its request) goes first.
-    resetCitation()
+  // Starts loading the stored messages again; whatever was loading before is now obsolete.
+  const startReload = () => {
     generationRef.current += 1
     moreInFlightRef.current = false
     const generation = generationRef.current
 
-    dispatch({ type: 'reload', generation })
-    loadFirstPage(dispatch, generation, conversationId, ALWAYS_CURRENT)
+    // Messages already on screen stay there until the new history has arrived.
+    dispatch({ type: 'refresh', generation })
+    loadFirstPage(
+      dispatch,
+      generation,
+      conversationId,
+      () => aliveRef.current && generationRef.current === generation,
+      {
+        onLoaded: decideFollow,
+        // A source may have been opened while the messages were still on screen.
+        onNotFound: resetCitation,
+      },
+    )
+  }
+
+  // The Reload button.
+  const handleReload = () => {
+    // The messages are about to be replaced: whatever source is open (and its request) goes first.
+    resetCitation()
+    startReload()
   }
 
   const handleLoadMore = () => {
-    if (moreInFlightRef.current || state.status !== 'ready' || !state.hasMore) {
+    if (moreInFlightRef.current || state.status !== 'ready' || !state.hasMore || state.refreshing) {
       return
     }
 
@@ -192,14 +284,34 @@ function ConversationView({ conversationId }) {
     const verdict = reconcileAnswered(current, response, conversationId, sentQuestion)
 
     if (verdict === 'append') {
+      followRef.current = isFollowing(endOfMessagesRef.current)
       dispatch({
         type: 'answer_appended',
         generation: generationRef.current,
         messages: [response.user_message, response.assistant_message],
       })
+
+      // A reload that is on its way may have read the messages before this answer was stored, and
+      // would then remove it again: it is replaced by a new one.
+      // (An open source stays open: stored messages do not change.)
+      if (current.refreshing) {
+        startReload()
+      }
     } else if (verdict === 'reload') {
       handleReload()
     }
+  }
+
+  // The question box reports the question it has just sent, and null once that request is over.
+  const handlePendingChange = (question) => {
+    if (question === null) {
+      setPending(null)
+      return
+    }
+
+    // The reader has just sent it, so the page moves to it.
+    followRef.current = true
+    setPending({ question, afterSeq: stateRef.current.items.at(-1)?.seq ?? 0 })
   }
 
   // The server says the conversation is gone: same neutral page as for a conversation never there.
@@ -207,6 +319,8 @@ function ConversationView({ conversationId }) {
   const handleAskNotFound = () => {
     resetCitation()
     dispatch({ type: 'not_found', generation: generationRef.current })
+    // A reload may still be reading pages: it is now obsolete, and must not bring the page back.
+    generationRef.current += 1
   }
 
   if (state.status === 'not_found') {
@@ -227,6 +341,8 @@ function ConversationView({ conversationId }) {
       onRetry={citation.retry}
     />
   )
+
+  const showPending = pending !== null && state.status === 'ready' && !isStored(state.items, pending)
 
   return (
     <div>
@@ -253,7 +369,7 @@ function ConversationView({ conversationId }) {
             {formatTimestamp(state.meta?.updated_at)}
           </p>
 
-          {state.items.length === 0 && <p>No messages yet.</p>}
+          {state.items.length === 0 && !showPending && <p>No messages yet.</p>}
 
           {state.items.map((message) => (
             <div key={message.id}>
@@ -280,9 +396,39 @@ function ConversationView({ conversationId }) {
           {state.moreError && <p>{state.moreError}</p>}
 
           {state.hasMore && (
-            <button type="button" onClick={handleLoadMore} disabled={state.loadingMore}>
+            <p>
+              Showing the first {state.items.length} messages. Newer messages are not loaded yet.
+            </p>
+          )}
+
+          {state.hasMore && (
+            <button
+              type="button"
+              onClick={handleLoadMore}
+              disabled={state.loadingMore || state.refreshing}
+            >
               {state.loadingMore ? 'Loading...' : 'Load more messages'}
             </button>
+          )}
+
+          {showPending && (
+            <div data-pending-question="">
+              <p>
+                <strong>{roleLabel('user')}</strong> <small>Waiting for an answer</small>
+              </p>
+              <p style={{ whiteSpace: 'pre-wrap' }}>{pending.question}</p>
+            </div>
+          )}
+
+          <div ref={endOfMessagesRef} />
+
+          {state.refreshing && <p role="status">Reloading the conversation...</p>}
+
+          {state.refreshError && (
+            <p role="alert">
+              Could not reload the conversation. {state.refreshError} The messages shown may be out
+              of date.
+            </p>
           )}
 
           <button type="button" onClick={handleReload}>
@@ -299,8 +445,11 @@ function ConversationView({ conversationId }) {
           conversationId={conversationId}
           onAnswered={handleAnswered}
           onNotFound={handleAskNotFound}
+          onPendingChange={handlePendingChange}
         />
       </div>
+
+      <div ref={bottomRef} />
     </div>
   )
 }

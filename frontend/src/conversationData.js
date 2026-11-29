@@ -7,7 +7,12 @@ import { NETWORK_ERROR_MESSAGE } from './apiErrors'
 // newIdempotencyKey, which reads the browser's random number source.)
 
 export const CONVERSATION_PAGE_SIZE = 20
-export const MESSAGE_PAGE_SIZE = 50
+// Messages are asked for 100 at a time (the backend's largest page): 99 are shown and the 100th is
+// the lookahead that says whether more exist (see the paged state below).
+export const MESSAGE_PAGE_SIZE = 99
+// How many such requests opening or reloading a conversation may make (so at most 990 messages
+// are loaded that way). Anything beyond is reached with "Load more messages".
+export const MESSAGE_HISTORY_MAX_REQUESTS = 10
 
 // The largest id the backend's integer primary key can hold. A bigger one cannot exist there.
 const MAX_CONVERSATION_ID = 2_147_483_647
@@ -78,6 +83,8 @@ export function formatTimestamp(value) {
 // ---------------------------------------------------------------------------------------------
 
 /**
+ * `refreshing` and `refreshError` exist only once a page has been refreshed (see 'refresh').
+ *
  * @typedef {{ id: number }} PagedItem  (the whole object is kept as received, never reduced)
  * @typedef {{
  *   status: 'loading' | 'ready' | 'error' | 'not_found',
@@ -121,6 +128,53 @@ function splitPage(received, pageSize) {
 }
 
 /**
+ * Loads a conversation's messages from the oldest on, one request after another, until the end of
+ * the conversation or MESSAGE_HISTORY_MAX_REQUESTS requests. The server's order is kept and the
+ * message objects (citations included) are kept as received; an id seen twice is kept once. The
+ * request itself is passed in, so nothing here touches the network.
+ *
+ * A failed request rejects the whole load: part of a history is never returned as if it were all
+ * of it. `isCurrent` is asked before every request, and once it says no the load stops.
+ * @param {(skip: number, limit: number) => Promise<PagedItem[]>} fetchPage
+ * @param {() => boolean} [isCurrent]
+ * @returns {Promise<{ items: PagedItem[], nextOffset: number, hasMore: boolean } | null>}
+ *   null when the load became obsolete before it finished
+ */
+export async function loadMessageHistory(fetchPage, isCurrent = () => true) {
+  const items = []
+  const seen = new Set()
+  let nextOffset = 0
+  let hasMore = true
+
+  for (let request = 0; hasMore && request < MESSAGE_HISTORY_MAX_REQUESTS; request += 1) {
+    if (!isCurrent()) {
+      return null
+    }
+
+    const received = await fetchPage(nextOffset, MESSAGE_PAGE_SIZE + 1)
+    const page = splitPage(received, MESSAGE_PAGE_SIZE)
+
+    for (const item of page.shown) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id)
+        items.push(item)
+      }
+    }
+
+    // As for "load more": moves by the items shown, not by the items kept.
+    nextOffset += page.shown.length
+    hasMore = page.hasMore
+  }
+
+  // It may have become obsolete while the last page was on its way.
+  if (!isCurrent()) {
+    return null
+  }
+
+  return { items, nextOffset, hasMore }
+}
+
+/**
  * @param {PagedState} state
  * @param {{ type: string, generation: number, [key: string]: any }} action
  * @returns {PagedState}
@@ -129,6 +183,24 @@ export function pagedReducer(state, action) {
   // A reload is the one action that starts a generation instead of belonging to one.
   if (action.type === 'reload') {
     return createPagedState(action.generation)
+  }
+
+  // A reload that keeps what is on screen until the new history has arrived. It starts a
+  // generation too. With nothing on screen to keep, it is an ordinary reload.
+  if (action.type === 'refresh') {
+    if (state.status !== 'ready') {
+      return createPagedState(action.generation)
+    }
+
+    return {
+      ...state,
+      generation: action.generation,
+      refreshing: true,
+      refreshError: '',
+      // A "load more" of the older generation will be ignored.
+      loadingMore: false,
+      moreError: '',
+    }
   }
 
   if (action.generation !== state.generation) {
@@ -150,9 +222,28 @@ export function pagedReducer(state, action) {
       }
     }
 
+    case 'history_loaded':
+      // The first view of a conversation, already assembled from one or more requests (see
+      // loadMessageHistory).
+      return {
+        ...state,
+        status: 'ready',
+        items: action.items,
+        nextOffset: action.nextOffset,
+        hasMore: action.hasMore,
+        error: '',
+        meta: action.meta ?? null,
+        refreshing: false,
+        refreshError: '',
+      }
+
+    case 'refresh_aborted':
+      // Cancelled on purpose (the session ended): not a failure, so no message.
+      return state.refreshing ? { ...state, refreshing: false } : state
+
     case 'more_requested':
       // Only one "load more" at a time, and only on a page that has one.
-      if (state.status !== 'ready' || !state.hasMore || state.loadingMore) {
+      if (state.status !== 'ready' || !state.hasMore || state.loadingMore || state.refreshing) {
         return state
       }
 
@@ -211,6 +302,14 @@ export function pagedReducer(state, action) {
       return { ...state, status: 'not_found', loadingMore: false }
 
     case 'failed':
+      if (state.refreshing) {
+        // The conversation is gone: the page no longer has anything to show. Any other failure
+        // leaves the messages on screen and only reports that they could not be reloaded.
+        return action.notFound
+          ? { ...state, status: 'not_found', refreshing: false }
+          : { ...state, refreshing: false, refreshError: action.message }
+      }
+
       if (state.status === 'loading') {
         return action.notFound
           ? { ...state, status: 'not_found' }

@@ -56,6 +56,8 @@ function writeDraft(scope, owner, question, held, offer = false) {
 
 // The question box of a conversation (conversationId) or of a conversation that does not exist yet
 // (conversationId null). The page that renders it decides what an answer means (`onAnswered`).
+// `onPendingChange`, if given, is told the question when it is sent and null when that request is
+// over (before `onAnswered`), so a page can show the question while it waits.
 //
 // One request at a time, and one idempotency key per page: the key of the newest request that has
 // no final answer yet, bound to the exact question and conversation it was sent with. Pressing
@@ -66,7 +68,7 @@ function writeDraft(scope, owner, question, held, offer = false) {
 // The key and its question are saved to this tab's sessionStorage BEFORE every request is sent,
 // and nothing is sent if that save fails, so a refresh while a request is on its way never loses
 // the key that makes a retry safe.
-function AskForm({ conversationId, onAnswered, onNotFound }) {
+function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
   const scope = conversationId === null ? 'new' : conversationId
   const inputId = useId()
 
@@ -308,6 +310,7 @@ function AskForm({ conversationId, onAnswered, onNotFound }) {
     setNotice('')
     setNewAttemptOffered(false)
     setBinding(next.binding)
+    onPendingChange?.(trimmed)
 
     let response = null
     let failure = null
@@ -327,6 +330,7 @@ function AskForm({ conversationId, onAnswered, onNotFound }) {
     }
 
     setPending(false)
+    onPendingChange?.(null)
 
     if (failed) {
       handleFailure(failure, countBefore, next.binding, sentText)
