@@ -22,6 +22,7 @@ from app.models.user import User
 from app.rag import indexing_hook as hook
 from app.rag import indexing_runner as runner
 from app.rag import indexing_service as svc
+from tests.document_factory import insert_document
 
 DOCUMENTS = "/api/v1/documents"
 
@@ -49,9 +50,9 @@ CHUNK_TEXT = "FastAPI dependency injection"
 # ---------- helpers ----------
 
 def create_document(client, headers, filename="notes.txt"):
-    response = client.post(DOCUMENTS, json={"filename": filename}, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["id"]
+    # Inserted directly: no endpoint is needed to make a metadata-only document (``client`` is
+    # kept so every call site stays as it was).
+    return insert_document(headers, filename)
 
 
 def get_status(client, headers, document_id):

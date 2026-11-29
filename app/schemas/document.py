@@ -3,12 +3,6 @@ from datetime import datetime
 from typing import Optional
 
 
-class DocumentCreate(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    filename: str = Field(min_length=1, max_length=255)
-    description: Optional[str] = Field(default=None, max_length=1000)
-
-
 class DocumentUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     filename: Optional[str] = Field(default=None, min_length=1, max_length=255)
@@ -26,3 +20,12 @@ class DocumentResponse(BaseModel):
     processing_status: Optional[str] = None
     processing_error: Optional[str] = None
     created_at: datetime
+    searchable: bool = Field(
+        description=(
+            "True when text extraction is complete and a successfully published index "
+            "exists for the current text and current embedding model. This is a readiness "
+            "signal, not a guarantee of retrieval availability. It is false while "
+            "re-indexing is queued, running, or failed, even though previously published "
+            "chunks may still be searchable. Chunking-version compatibility is not checked."
+        ),
+    )

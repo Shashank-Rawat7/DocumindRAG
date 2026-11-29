@@ -13,6 +13,7 @@ from app.main import app
 from app.models.document import Document
 from app.rag import indexing_hook
 from app.rag.indexing_runner import IndexingRunResult, RunOutcome
+from tests.document_factory import insert_document
 
 DOCUMENTS = "/api/v1/documents"
 UPLOAD = f"{DOCUMENTS}/upload"
@@ -22,7 +23,7 @@ ONE_MB = 1024 * 1024
 STORED_NAME = re.compile(r"^[0-9a-f]{32}\.[a-z]+$")
 RESPONSE_FIELDS = {
     "id", "filename", "description", "content_type",
-    "size_bytes", "processing_status", "processing_error", "created_at",
+    "size_bytes", "processing_status", "processing_error", "created_at", "searchable",
 }
 
 
@@ -249,9 +250,9 @@ def test_download_uses_the_current_display_name_after_a_rename(client, auth_head
 
 
 def test_download_of_a_metadata_only_document_returns_404(client, auth_headers):
-    doc = client.post(DOCUMENTS, json={"filename": "no-file.txt"}, headers=auth_headers).json()
+    document_id = insert_document(auth_headers, "no-file.txt")
 
-    response = client.get(f"{DOCUMENTS}/{doc['id']}/download", headers=auth_headers)
+    response = client.get(f"{DOCUMENTS}/{document_id}/download", headers=auth_headers)
 
     assert response.status_code == 404
     assert response.json()["detail"] == "File not found"
@@ -363,7 +364,7 @@ def test_deleting_the_account_removes_all_of_the_users_files_and_only_theirs(
     bob = make_user("bob@example.com")
     upload(client, alice, "a1.txt", b"a1")
     upload(client, alice, "a2.txt", b"a2")
-    client.post(DOCUMENTS, json={"filename": "no-file.txt"}, headers=alice)
+    insert_document(alice, "no-file.txt")
     bob_doc = upload(client, bob, "b1.txt", b"b1").json()
     assert len(stored_files(tmp_path)) == 3
 

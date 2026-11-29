@@ -30,6 +30,7 @@ from app.rag import indexing_service as svc
 from app.rag.embedder import EmbedderUnavailableError
 from app.rag.text_boundaries import is_ignorable
 from app.rag.token_offsets import map_token_offsets
+from tests.document_factory import insert_document
 
 DOCUMENTS = "/api/v1/documents"
 
@@ -66,9 +67,9 @@ S_PUBLICATION = slice(6, None)  # source_version and every indexed_* column
 # ---------- helpers ----------
 
 def create_document(client, headers, filename="notes.txt"):
-    response = client.post(DOCUMENTS, json={"filename": filename}, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["id"]
+    # Inserted directly: no endpoint is needed to make a metadata-only document (``client`` is
+    # kept so every call site stays as it was).
+    return insert_document(headers, filename)
 
 
 def post_indexing(client, headers, document_id):

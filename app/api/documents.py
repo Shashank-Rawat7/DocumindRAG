@@ -27,23 +27,40 @@ from app.core.processing import process_document
 from app.core.rate_limit import limiter
 from app.crud import document as crud
 from app.models.user import User
+from app.rag.embedder import get_embedder
 from app.rag.indexing_hook import index_after_extraction
-from app.schemas.document import DocumentCreate, DocumentResponse, DocumentUpdate
+from app.schemas.document import DocumentResponse, DocumentUpdate
 
 router = APIRouter()
 
-@router.post(
-    "/documents",
-    response_model=DocumentResponse,
-    status_code=201,
-    responses=DOCUMENT_COLLECTION,
+_RESPONSE_FIELDS = tuple(
+    name for name in DocumentResponse.model_fields if name != "searchable"
 )
-def create_document(
-    data: DocumentCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    return crud.create_document(db, data, owner_id=current_user.id)
+
+
+def _current_embedding_id() -> str:
+    """The id of the embedder retrieval uses. Constructing it does not load the model."""
+    return get_embedder().embedding_id
+
+
+def _responses(db: Session, owner_id: int, docs: list) -> list[DocumentResponse]:
+    """DocumentResponse for each document, with ``searchable`` from ONE extra query.
+
+    The same code serves every endpoint that returns a document, so a document's
+    flag cannot differ between the list and the single-document responses.
+    """
+    flags = crud.get_searchable_flags(
+        db, owner_id, [doc.id for doc in docs], _current_embedding_id()
+    )
+    return [
+        DocumentResponse.model_validate(
+            {
+                **{name: getattr(doc, name) for name in _RESPONSE_FIELDS},
+                "searchable": flags.get(doc.id, False),
+            }
+        )
+        for doc in docs
+    ]
 
 @router.post(
     "/documents/upload",
@@ -90,7 +107,7 @@ def upload_document(
     # Runs after extraction; the hook handles extraction-status gating.
     background_tasks.add_task(index_after_extraction, doc.id)
 
-    return doc
+    return _responses(db, current_user.id, [doc])[0]
 
 
 @router.get("/documents/{document_id}/download", responses=DOCUMENT_DOWNLOAD)
@@ -120,7 +137,8 @@ def list_documents(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return crud.get_documents(db, owner_id=current_user.id, skip=skip, limit=limit)
+    docs = crud.get_documents(db, owner_id=current_user.id, skip=skip, limit=limit)
+    return _responses(db, current_user.id, docs)
 
 
 @router.get(
@@ -140,7 +158,7 @@ def get_document(
     )
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    return doc
+    return _responses(db, current_user.id, [doc])[0]
 
 
 @router.patch(
@@ -162,7 +180,7 @@ def update_document(
     )
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    return doc
+    return _responses(db, current_user.id, [doc])[0]
 
 
 @router.delete("/documents/{document_id}", status_code=204, responses=DOCUMENT_ITEM)

@@ -18,6 +18,7 @@ from app.core.database import engine
 from app.models.chunk import EMBEDDING_DIM, DocumentChunk
 from app.models.document import Document
 from app.models.user import User
+from tests.document_factory import insert_document
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DOCUMENTS = "/api/v1/documents"
@@ -122,9 +123,8 @@ def chunk_count(db, document_id=None):
 
 
 def create_document(client, headers, filename):
-    response = client.post(DOCUMENTS, json={"filename": filename}, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["id"]
+    # Inserted directly (``client`` is kept so every call site stays as it was).
+    return insert_document(headers, filename)
 
 
 @pytest.fixture

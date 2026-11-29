@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core.security import decode_access_token
 from app.models.document import Document
 from app.models.user import User
+from tests.document_factory import insert_document
 
 REGISTER = "/api/v1/auth/register"
 LOGIN = "/api/v1/auth/login"
@@ -238,8 +239,8 @@ def test_delete_account_requires_authentication(client):
 
 
 def test_delete_account_cascades_to_the_users_documents(client, auth_headers, db):
-    client.post(DOCUMENTS, json={"filename": "a.txt"}, headers=auth_headers)
-    client.post(DOCUMENTS, json={"filename": "b.txt"}, headers=auth_headers)
+    insert_document(auth_headers, "a.txt")
+    insert_document(auth_headers, "b.txt")
     assert db.query(Document).count() == 2
 
     client.delete(ME, headers=auth_headers)
@@ -250,8 +251,8 @@ def test_delete_account_cascades_to_the_users_documents(client, auth_headers, db
 def test_delete_account_leaves_other_users_untouched(client, make_user, db):
     alice = make_user("alice@example.com")
     bob = make_user("bob@example.com")
-    client.post(DOCUMENTS, json={"filename": "alice.txt"}, headers=alice)
-    client.post(DOCUMENTS, json={"filename": "bob.txt"}, headers=bob)
+    insert_document(alice, "alice.txt")
+    insert_document(bob, "bob.txt")
 
     assert client.delete(ME, headers=alice).status_code == 204
 

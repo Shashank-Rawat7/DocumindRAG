@@ -1,25 +1,11 @@
+from sqlalchemy import and_, exists, select
 from sqlalchemy.orm import Session
+from app.models.chunk import DocumentChunk
 from app.models.document import Document
-from app.schemas.document import DocumentCreate, DocumentUpdate
+from app.rag.indexing_service import retrievable_filter
+from app.schemas.document import DocumentUpdate
 from app.core import storage
 
-
-def create_document(
-    db: Session,
-    data: DocumentCreate,
-    owner_id: int
-) -> Document:
-    new_doc = Document(
-        filename=data.filename,
-        description=data.description,
-        owner_id=owner_id
-    )
-
-    db.add(new_doc)
-    db.commit()
-    db.refresh(new_doc)
-
-    return new_doc
 
 def create_uploaded_document(
     db: Session,
@@ -80,6 +66,41 @@ def get_documents(
     .limit(limit)
     .all()
 )
+
+
+def get_searchable_flags(
+    db: Session,
+    owner_id: int,
+    document_ids: list[int],
+    embedding_id: str,
+) -> dict[int, bool]:
+    """Which of the owner's documents are searchable, in one SELECT for all of them.
+
+    Searchable means: extraction completed, indexing finished ('indexed') with no
+    recorded error, the published index belongs to the current text and was built
+    by ``embedding_id``, and chunk rows exist. The version and embedding conditions
+    are ``retrievable_filter`` itself, so this can never accept a document that
+    retrieval would not search. It is stricter on purpose: retrieval still searches
+    published chunks while a re-index is pending, running or failed, but this flag
+    is False in those states. A foreign or missing id is simply absent from the
+    result. Every value is a real bool (NULL columns give False, never None).
+    """
+    ids = list(dict.fromkeys(document_ids))
+    if not ids:
+        return {}
+    statement = select(
+        Document.id,
+        and_(
+            Document.processing_status == "completed",
+            Document.indexing_status == "indexed",
+            Document.indexing_error.is_(None),
+            retrievable_filter(embedding_id),
+            exists()
+            .where(DocumentChunk.document_id == Document.id)
+            .correlate(Document),
+        ).label("searchable"),
+    ).where(Document.owner_id == owner_id, Document.id.in_(ids))
+    return {row.id: row.searchable is True for row in db.execute(statement)}
 
 
 def update_document(

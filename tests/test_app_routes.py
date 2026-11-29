@@ -8,7 +8,6 @@ EXPECTED = {
     ("DELETE", "/api/v1/auth/me", "auth"),
     ("POST", "/api/v1/auth/register", "auth"),
     ("GET", "/api/v1/documents", "documents"),
-    ("POST", "/api/v1/documents", "documents"),
     ("POST", "/api/v1/documents/upload", "documents"),
     ("DELETE", "/api/v1/documents/{document_id}", "documents"),
     ("GET", "/api/v1/documents/{document_id}", "documents"),

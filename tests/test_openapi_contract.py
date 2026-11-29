@@ -18,6 +18,7 @@ from app.core.rate_limit import limiter
 from app.main import app
 from app.rag.chat_idempotency import IdempotencyKeyError, validate_idempotency_key
 from app.rag.chat_request_validation import MAX_QUESTION_CHARS
+from tests.document_factory import insert_document
 
 P = "/api/v1"
 ASK = f"{P}/ask"
@@ -31,7 +32,6 @@ DOCUMENTED = {
     ("POST", f"{P}/auth/register"): {"201", "400", "422", "429"},
     ("POST", f"{P}/auth/login"): {"200", "401", "422", "429"},
     ("DELETE", f"{P}/auth/me"): {"204", "401"},
-    ("POST", f"{P}/documents"): {"201", "401", "422"},
     ("GET", f"{P}/documents"): {"200", "401", "422"},
     ("POST", f"{P}/documents/upload"): {
         "201",
@@ -229,10 +229,37 @@ def test_error_bodies_use_the_declared_models(schema, method, path):
             assert ref_name(response) == expected, (method, path)
 
 
+def test_document_response_publishes_a_required_boolean_searchable_flag(schema):
+    model = schema["components"]["schemas"]["DocumentResponse"]
+
+    assert model["properties"]["searchable"]["type"] == "boolean"
+    assert "searchable" in model["required"]
+    description = " ".join(model["properties"]["searchable"]["description"].split())
+    assert "readiness signal, not a guarantee of retrieval availability" in description
+    assert (
+        "false while re-indexing is queued, running, or failed" in description
+    )
+    assert "previously published chunks may still be searchable" in description
+    assert "Chunking-version compatibility is not checked" in description
+    # additive change: every earlier field is still there and keeps its requiredness
+    assert {
+        "id",
+        "filename",
+        "description",
+        "content_type",
+        "size_bytes",
+        "processing_status",
+        "processing_error",
+        "created_at",
+    } <= set(model["properties"])
+    assert "searchable" not in schema["components"]["schemas"]["DocumentUpdate"][
+        "properties"
+    ]
+
+
 def test_success_responses_still_point_at_their_models(schema):
     expected = {
         ("POST", f"{P}/documents/upload", "201"): "DocumentResponse",
-        ("POST", f"{P}/documents", "201"): "DocumentResponse",
         ("GET", f"{P}/documents/{{document_id}}", "200"): "DocumentResponse",
         ("PATCH", f"{P}/documents/{{document_id}}", "200"): "DocumentResponse",
         ("GET", INDEXING, "200"): "IndexingStatusResponse",
@@ -455,13 +482,8 @@ def test_the_patch_documentation_changed_no_type_default_or_constraint(schema):
 
 
 def test_the_patch_runtime_matches_the_documented_semantics(client, auth_headers):
-    created = client.post(
-        f"{P}/documents",
-        json={"filename": "notes.txt", "description": "keep me"},
-        headers=auth_headers,
-    )
-    assert created.status_code == 201
-    url = f"{P}/documents/{created.json()['id']}"
+    document_id = insert_document(auth_headers, "notes.txt", "keep me")
+    url = f"{P}/documents/{document_id}"
 
     def patch(body):
         return client.patch(url, json=body, headers=auth_headers)
@@ -649,11 +671,7 @@ def test_document_routes_return_documented_statuses(client, auth_headers, schema
     )
     assert "415" in documented(schema, "POST", f"{P}/documents/upload")
 
-    metadata_only = client.post(
-        f"{P}/documents", json={"filename": "m"}, headers=auth_headers
-    )
-    assert metadata_only.status_code == 201
-    document_id = metadata_only.json()["id"]
+    document_id = insert_document(auth_headers, "m")
     not_ready = client.post(
         f"{P}/documents/{document_id}/indexing", headers=auth_headers
     )
