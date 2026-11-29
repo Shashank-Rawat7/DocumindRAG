@@ -2,7 +2,13 @@
 // table from extraction and indexing facts to a state), both pure.
 import { describe, expect, it } from 'vitest'
 
-import { describeReadiness, readIndexingStatus } from './documentReadiness'
+import {
+  describeReadiness,
+  expectedSearchable,
+  isIndexReady,
+  readIndexingStatus,
+  terminalIndexingKey,
+} from './documentReadiness'
 
 // An answer as GET /documents/{id}/indexing sends it: a document that is indexed and current.
 const answer = (extra = {}) => ({
@@ -573,5 +579,78 @@ describe('describeReadiness: it never throws', () => {
     describeReadiness(input)
 
     expect(input).toEqual(copy)
+  })
+})
+
+describe('isIndexReady: only searchable === true counts', () => {
+  it('is true for true', () => {
+    expect(isIndexReady({ searchable: true })).toBe(true)
+  })
+
+  it.each([
+    ['false', { searchable: false }],
+    ['a missing field', {}],
+    ['undefined', { searchable: undefined }],
+    ['null', { searchable: null }],
+    ['the string "true"', { searchable: 'true' }],
+    ['1', { searchable: 1 }],
+    ['no object', null],
+    ['a string', 'x'],
+    ['nothing', undefined],
+  ])('is false for %s', (name, document) => {
+    expect(isIndexReady(document)).toBe(false)
+  })
+})
+
+describe('terminalIndexingKey and expectedSearchable', () => {
+  const NOT_TERMINAL = [
+    ['not queued', { indexing_status: null, indexing_attempt: 0, indexed_at: null, index_current: false, published_chunks_present: false }],
+    ['queued', { indexing_status: 'pending', indexed_at: null, index_current: false, published_chunks_present: false }],
+    ['indexing', { indexing_status: 'indexing', indexed_at: null, index_current: false, published_chunks_present: false, in_progress: true }],
+    ['an unfamiliar status', { indexing_status: 'weird' }],
+  ]
+
+  it.each(NOT_TERMINAL)('%s is not terminal: no key, no expectation', (name, extra) => {
+    expect(terminalIndexingKey(indexingOf(extra))).toBeNull()
+    expect(expectedSearchable(indexingOf(extra))).toBeNull()
+  })
+
+  it.each([
+    ['nothing', undefined],
+    ['a malformed answer', { ok: false }],
+    ['null', null],
+  ])('%s gives no key and no expectation', (name, indexing) => {
+    expect(terminalIndexingKey(indexing)).toBeNull()
+    expect(expectedSearchable(indexing)).toBeNull()
+  })
+
+  it('an indexed, current document with chunks and no error expects true', () => {
+    expect(typeof terminalIndexingKey(indexingOf())).toBe('string')
+    expect(expectedSearchable(indexingOf())).toBe(true)
+  })
+
+  it.each([
+    ['failed', { indexing_status: 'failed', indexing_error: 'boom', index_current: false }],
+    ['indexed but out of date', { index_current: false }],
+    ['indexed without chunks', { published_chunks_present: false }],
+    ['indexed with an error from the last attempt', { indexing_error: 'last attempt failed' }],
+  ])('%s expects false', (name, extra) => {
+    expect(typeof terminalIndexingKey(indexingOf(extra))).toBe('string')
+    expect(expectedSearchable(indexingOf(extra))).toBe(false)
+  })
+
+  it('a new attempt or a new publication is a new key; the same outcome is the same key', () => {
+    const base = terminalIndexingKey(indexingOf())
+
+    expect(terminalIndexingKey(indexingOf())).toBe(base)
+    expect(terminalIndexingKey(indexingOf({ indexing_attempt: 2 }))).not.toBe(base)
+    expect(terminalIndexingKey(indexingOf({ indexed_at: '2026-02-01T00:00:00Z' }))).not.toBe(base)
+  })
+
+  it('never throws on hostile input', () => {
+    const hostile = new Proxy({}, { get: () => { throw new Error('boom') } })
+
+    expect(terminalIndexingKey(hostile)).toBeNull()
+    expect(expectedSearchable(hostile)).toBeNull()
   })
 })

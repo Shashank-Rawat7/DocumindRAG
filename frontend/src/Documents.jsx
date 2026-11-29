@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  createDocument,
   deleteDocument,
   getDocument,
   listDocuments,
@@ -8,9 +7,10 @@ import {
   uploadDocument,
 } from './api'
 import { isAbortError } from './apiErrors'
-import { describeReadiness } from './documentReadiness'
+import { describeReadiness, isIndexReady } from './documentReadiness'
 import { actionLabelFor, OUTCOME_MESSAGES, QUEUED_RECOVERY_NOTE } from './indexingRequest'
 import { useIndexingRequests } from './useIndexingRequests'
+import { useSearchableRefresh } from './useSearchableRefresh'
 
 // These mirror the backend (settings.allowed_extensions and max_upload_mb) so obvious mistakes are
 // caught before uploading. The backend still validates everything and has the final say.
@@ -163,16 +163,16 @@ function Documents() {
   // a click on "Index now" and its relatives sends (useIndexingRequests.js).
   const { statuses: indexingStatuses, requestStates, requestIndexing } = useIndexingRequests(documents)
 
+  // Keeps each row's `searchable` fresh: when indexing reaches a terminal outcome and the row
+  // disagrees with it, that one document is read again (useSearchableRefresh.js).
+  useSearchableRefresh(documents, indexingStatuses, setDocuments)
+
   const [loading, setLoading] = useState(true)
-  const [creating, setCreating] = useState(false)
   const [updating, setUpdating] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
-
-  const [filename, setFilename] = useState('')
-  const [description, setDescription] = useState('')
 
   const [editingDocument, setEditingDocument] = useState(null)
   const [editFilename, setEditFilename] = useState('')
@@ -348,35 +348,6 @@ function Documents() {
     }
   }, [activePollingKey])
 
-  const handleCreateDocument = async (event) => {
-  event.preventDefault()
-
-  setCreating(true)
-
-  try {
-    const data = await createDocument(filename, description)
-
-    setDocuments((previousDocuments) => [
-      ...previousDocuments,
-      data,
-    ])
-
-    setFilename('')
-    setDescription('')
-    setSuccess('Document created successfully!')
-    setError('')
-  } catch (err) {
-    // Cancelled on purpose (the session ended): not a failure to show.
-    if (isAbortError(err)) {
-      return
-    }
-
-    setError(err.message)
-  } finally {
-    setCreating(false)
-  }
-   }
-
   const handleUploadDocument = async (event) => {
     event.preventDefault()
 
@@ -493,36 +464,6 @@ function Documents() {
 
     {statusNote && <p>{statusNote}</p>}
 
-    <h2>Create Document</h2>
-
-    <form onSubmit={handleCreateDocument}>
-        <div>
-            <label htmlFor="filename">Filename</label>
-
-            <input
-            id="filename"
-            type="text"
-            value={filename}
-            onChange={(event) => setFilename(event.target.value)}
-            />
-        </div>
-
-        <div>
-            <label htmlFor="description">Description</label>
-
-            <input
-            id="description"
-            type="text"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            />
-        </div>
-
-        <button type="submit" disabled={creating}>
-                {creating ? 'Creating...' : 'Create Document'}
-        </button>
-    </form>
-
     <h2>Upload Document</h2>
 
     <form onSubmit={handleUploadDocument}>
@@ -578,6 +519,10 @@ function Documents() {
               status={document.processing_status}
               error={document.processing_error}
             />
+
+            {/* The backend's readiness summary. Shown for true only: false is explained by the
+                detailed index status below, and nothing here depends on it. */}
+            {isIndexReady(document) && <p>Index ready</p>}
 
             {document.processing_status === 'completed' && (
               <IndexingStatus

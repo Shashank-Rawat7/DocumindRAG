@@ -1,13 +1,12 @@
 // The read-only indexing line on the Documents page: shown only for completed documents, asked once
 // per completed document, never polled or retried, never started from here (no POST).
 // The page talks to the server only through api.js, which is replaced here.
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from './apiErrors'
 import {
-  createDocument,
   deleteDocument,
   getDocument,
   getIndexingStatus,
@@ -18,7 +17,6 @@ import {
 import Documents from './Documents'
 
 vi.mock('./api', () => ({
-  createDocument: vi.fn(),
   deleteDocument: vi.fn(),
   getDocument: vi.fn(),
   getIndexingStatus: vi.fn(),
@@ -322,7 +320,6 @@ describe('extraction polling', () => {
     expect(getIndexingStatus).toHaveBeenCalledTimes(1)
     expect(getDocument).toHaveBeenCalledTimes(1)
     expect(screen.getByText('Index status: Waiting to be indexed')).toBeInTheDocument()
-    expect(createDocument).not.toHaveBeenCalled()
     expect(uploadDocument).not.toHaveBeenCalled()
     expect(updateDocument).not.toHaveBeenCalled()
     expect(deleteDocument).not.toHaveBeenCalled()
@@ -458,5 +455,162 @@ describe('changes to the list', () => {
 
     expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
     expect(idsAsked()).toEqual([2])
+  })
+})
+
+// F-A: the backend's `searchable` summary. A badge for true only, a targeted re-read of ONE
+// document when indexing has reached a terminal outcome the row disagrees with, nothing gated.
+describe('the "Index ready" badge and the targeted refresh', () => {
+  const BADGE = 'Index ready'
+  const FAILED_ANSWER = {
+    indexing_status: 'failed',
+    indexing_error: 'The index could not be saved',
+    indexed_at: null,
+    index_current: false,
+    published_chunks_present: false,
+  }
+
+  it('searchable true shows the badge next to the detailed status, and reads nothing again', async () => {
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: true })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText(BADGE)).toBeInTheDocument()
+    expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
+    await settle()
+    expect(getDocument).not.toHaveBeenCalled()
+  })
+
+  it('searchable false shows no badge and no negative claim, only the detailed status', async () => {
+    getIndexingStatus.mockImplementation((id) => Promise.resolve(answer(id, QUEUED)))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Waiting to be indexed')).toBeInTheDocument()
+    await settle()
+    expect(screen.queryByText(BADGE)).not.toBeInTheDocument()
+    expect(screen.queryByText(/not searchable|unavailable|searchable/i)).not.toBeInTheDocument()
+    expect(getDocument).not.toHaveBeenCalled()
+  })
+
+  it('a missing searchable is not treated as false: no badge, no extra request', async () => {
+    listDocuments.mockResolvedValue([row(1, 'completed')])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
+    await settle()
+    expect(screen.queryByText(BADGE)).not.toBeInTheDocument()
+    expect(getDocument).not.toHaveBeenCalled()
+  })
+
+  it('a non-boolean searchable is ignored in the same way', async () => {
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: 'true' })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
+    await settle()
+    expect(screen.queryByText(BADGE)).not.toBeInTheDocument()
+    expect(getDocument).not.toHaveBeenCalled()
+  })
+
+  it('an indexed status while the row says false reads that one document and shows the badge', async () => {
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: true }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false }), row(2, 'completed', { searchable: true })])
+
+    render(<Documents />)
+
+    await waitFor(() => expect(screen.getAllByText(BADGE)).toHaveLength(2))
+    expect(getDocument).toHaveBeenCalledTimes(1)
+    expect(getDocument).toHaveBeenCalledWith(1)
+    expect(listDocuments).toHaveBeenCalledTimes(1)
+  })
+
+  it('only searchable is copied: the rest of the row, such as an edit, is kept', async () => {
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: true, filename: 'server-name.txt' }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText(BADGE)).toBeInTheDocument()
+    expect(screen.getByText('file1.txt')).toBeInTheDocument()
+    expect(screen.queryByText('server-name.txt')).not.toBeInTheDocument()
+  })
+
+  it('one outcome costs one request, even when the answer still disagrees and the page re-renders', async () => {
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: false }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
+    await settle()
+    await settle()
+    await settle()
+
+    expect(getDocument).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(BADGE)).not.toBeInTheDocument()
+  })
+
+  it('a failed outcome while the row says true reads the document, and the badge goes away', async () => {
+    getIndexingStatus.mockImplementation((id) => Promise.resolve(answer(id, FAILED_ANSWER)))
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: false }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: true })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Indexing failed')).toBeInTheDocument()
+
+    await waitFor(() => expect(screen.queryByText(BADGE)).not.toBeInTheDocument())
+    expect(getDocument).toHaveBeenCalledTimes(1)
+  })
+
+  it('a failed read leaves the page as it was: no error, no retry', async () => {
+    getDocument.mockRejectedValue(new ApiError('The server exploded.', 500, { kind: 'unknown' }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
+    await settle()
+    await settle()
+
+    expect(getDocument).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('The server exploded.')).not.toBeInTheDocument()
+    expect(screen.queryByText(BADGE)).not.toBeInTheDocument()
+  })
+
+  it('an answer that arrives after the page is gone changes nothing and does not throw', async () => {
+    const pending = deferred()
+    getDocument.mockReturnValue(pending.promise)
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+
+    const { unmount } = render(<Documents />)
+    await screen.findByText('Index status: Indexed')
+    await settle()
+    expect(getDocument).toHaveBeenCalledTimes(1)
+
+    unmount()
+    await act(async () => pending.resolve(row(1, 'completed', { searchable: true })))
+
+    expect(getDocument).toHaveBeenCalledTimes(1)
+  })
+
+  it('nothing is gated by searchable: the indexing action, upload, edit and delete stay usable', async () => {
+    getIndexingStatus.mockImplementation((id) => Promise.resolve(answer(id, QUEUED)))
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: true }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: true })])
+
+    render(<Documents />)
+
+    expect(await screen.findByText(BADGE)).toBeInTheDocument()
+    expect(await screen.findByText('Index status: Waiting to be indexed')).toBeInTheDocument()
+    await settle()
+    expect(screen.getByRole('button', { name: 'Request indexing again (file1.txt)' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Upload Document' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled()
   })
 })

@@ -1,6 +1,6 @@
 // A request that was cancelled on purpose (the session ended, kind "aborted") is not a failure:
-// the Documents page must show no error for it and must not stay busy. These tests cover all six
-// places in Documents.jsx that handle a failed request (list, create, upload, update, delete and
+// the Documents page must show no error for it and must not stay busy. These tests cover all five
+// places in Documents.jsx that handle a failed request (list, upload, update, delete and
 // the status polling), and check that a genuine failure at each of them is still shown.
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from './apiErrors'
 import {
-  createDocument,
   deleteDocument,
   getDocument,
   listDocuments,
@@ -20,7 +19,6 @@ import Documents from './Documents'
 // The page talks to the server only through api.js, which is replaced here. The errors are built
 // from the real ApiError, so the page's own isAbortError check is what is being exercised.
 vi.mock('./api', () => ({
-  createDocument: vi.fn(),
   deleteDocument: vi.fn(),
   getDocument: vi.fn(),
   getIndexingStatus: vi.fn(),
@@ -53,16 +51,6 @@ afterEach(() => {
 // For each place that can fail: how to make the user trigger it, the api function it calls, and
 // the text that shows the page is busy with it.
 const SITES = [
-  {
-    name: 'create',
-    mock: createDocument,
-    busy: 'Creating...',
-    idle: 'Create Document',
-    trigger: async (user) => {
-      await user.type(screen.getByLabelText('Filename'), 'new.txt')
-      await user.click(screen.getByRole('button', { name: 'Create Document' }))
-    },
-  },
   {
     name: 'upload',
     mock: uploadDocument,

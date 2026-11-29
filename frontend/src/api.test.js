@@ -206,7 +206,6 @@ describe('public and protected requests', () => {
     ['register', (api) => api.register('user@example.com', 'pw'), false],
     ['listDocuments', (api) => api.listDocuments(), true],
     ['getDocument', (api) => api.getDocument(1), true],
-    ['createDocument', (api) => api.createDocument('a.txt', 'd'), true],
     ['updateDocument', (api) => api.updateDocument(1, 'a.txt', 'd'), true],
     ['deleteDocument', (api) => api.deleteDocument(1), true],
     ['uploadDocument', (api) => api.uploadDocument(new File(['x'], 'x.txt'), 'd'), true],

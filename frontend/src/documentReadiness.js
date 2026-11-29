@@ -224,3 +224,74 @@ export function describeReadiness(input) {
     return result('unknown', null, 'malformed')
   }
 }
+
+// ---- The backend's `searchable` summary (F-A) ------------------------------------------------
+//
+// DocumentResponse.searchable is a readiness SIGNAL, not a retrieval guarantee: true when
+// extraction is complete and a successfully published index exists for the current text and
+// embedding model. It is false while re-indexing is queued, running or failed, even though earlier
+// chunks may still be searched. The page therefore shows a badge for `true` only and never turns
+// `false` into a claim: the detailed indexing status above stays the explanation. A missing or
+// non-boolean value (an older server, a partial object) is "not known", NOT false.
+
+/** Whether the document carries `searchable === true`. Anything else, missing included, is false. */
+export function isIndexReady(document) {
+  return document !== null && typeof document === 'object' && document.searchable === true
+}
+
+/**
+ * A string that names one TERMINAL indexing outcome ('indexed' or 'failed'), or null when the
+ * answer is malformed or the status is not terminal (not queued, pending, indexing, unknown).
+ * Two answers with the same key describe the same outcome, so it is what keeps one outcome from
+ * being acted on twice; a new attempt or a new publication changes the key.
+ *
+ * @param {{ ok: boolean, status?: object } | undefined} indexing what readIndexingStatus returned
+ * @returns {string | null}
+ */
+export function terminalIndexingKey(indexing) {
+  try {
+    if (indexing?.ok !== true || !isCompleteStatus(indexing.status)) {
+      return null
+    }
+
+    const status = indexing.status
+
+    if (status.indexingStatus !== 'indexed' && status.indexingStatus !== 'failed') {
+      return null
+    }
+
+    return [
+      status.indexingStatus,
+      status.indexingAttempt,
+      status.indexedAt,
+      status.indexCurrent,
+      status.publishedChunksPresent,
+      status.indexingError !== null,
+    ].join('|')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What `searchable` should be once indexing has reached the terminal outcome in `indexing`
+ * (the backend's rule: indexed, current, chunks published, no recorded error), or null when the
+ * outcome is not terminal or the answer is not usable.
+ *
+ * @param {{ ok: boolean, status?: object } | undefined} indexing
+ * @returns {boolean | null}
+ */
+export function expectedSearchable(indexing) {
+  if (terminalIndexingKey(indexing) === null) {
+    return null
+  }
+
+  const status = indexing.status
+
+  return (
+    status.indexingStatus === 'indexed' &&
+    status.indexCurrent === true &&
+    status.publishedChunksPresent === true &&
+    status.indexingError === null
+  )
+}

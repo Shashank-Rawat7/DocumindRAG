@@ -254,14 +254,6 @@ export function getDocument(documentId) {
   return request(`/documents/${encodeURIComponent(documentId)}`, { auth: true })
 }
 
-export function createDocument(filename, description) {
-  return request('/documents', {
-    method: 'POST',
-    body: { filename, description },
-    auth: true,
-  })
-}
-
 export function updateDocument(documentId, filename, description) {
   return request(`/documents/${encodeURIComponent(documentId)}`, {
     method: 'PATCH',

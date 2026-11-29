@@ -398,15 +398,15 @@ describe('the protected page is remounted exactly when the identity changes', ()
     const user = userEvent.setup()
     renderApp('/documents')
     await pageLoaded(calls)
-    await user.type(screen.getByLabelText('Filename'), 'half-typed')
-    expect(screen.getByLabelText('Filename')).toHaveValue('half-typed')
+    await user.type(screen.getByLabelText('Description'), 'half-typed')
+    expect(screen.getByLabelText('Description')).toHaveValue('half-typed')
 
     act(() => {
       setToken('tok-B')
     })
     await pageLoaded(calls, 2)
 
-    expect(screen.getByLabelText('Filename')).toHaveValue('')
+    expect(screen.getByLabelText('Description')).toHaveValue('')
     expect(listRequests(calls)[1].auth).toBe('Bearer tok-B')
   })
 
@@ -416,13 +416,13 @@ describe('the protected page is remounted exactly when the identity changes', ()
     const user = userEvent.setup()
     renderApp('/documents')
     await pageLoaded(calls)
-    await user.type(screen.getByLabelText('Filename'), 'half-typed')
+    await user.type(screen.getByLabelText('Description'), 'half-typed')
 
     remoteChange('tok-B')
     await waitFor(() => expect(listRequests(calls).length).toBeGreaterThanOrEqual(2))
     await act(async () => {})
 
-    expect(screen.getByLabelText('Filename')).toHaveValue('')
+    expect(screen.getByLabelText('Description')).toHaveValue('')
     // The page may be mounted more than once while the redirect to "/" settles (a known
     // inefficiency, accepted in the F1.3 review), so the count is not pinned; what matters is whose token is used.
     const afterSwitch = listRequests(calls).slice(1)
@@ -436,7 +436,7 @@ describe('the protected page is remounted exactly when the identity changes', ()
     const user = userEvent.setup()
     renderApp('/documents')
     await pageLoaded(calls)
-    await user.type(screen.getByLabelText('Filename'), 'half-typed')
+    await user.type(screen.getByLabelText('Description'), 'half-typed')
 
     act(() => {
       window.dispatchEvent(
@@ -449,7 +449,7 @@ describe('the protected page is remounted exactly when the identity changes', ()
       )
     })
 
-    expect(screen.getByLabelText('Filename')).toHaveValue('half-typed')
+    expect(screen.getByLabelText('Description')).toHaveValue('half-typed')
     expect(listRequests(calls)).toHaveLength(1)
   })
 
@@ -459,11 +459,11 @@ describe('the protected page is remounted exactly when the identity changes', ()
     const user = userEvent.setup()
     renderApp('/documents')
     await pageLoaded(calls)
-    await user.type(screen.getByLabelText('Filename'), 'half-typed')
+    await user.type(screen.getByLabelText('Description'), 'half-typed')
 
     await user.click(screen.getByRole('link', { name: 'Documents' }))
 
-    expect(screen.getByLabelText('Filename')).toHaveValue('half-typed')
+    expect(screen.getByLabelText('Description')).toHaveValue('half-typed')
     expect(listRequests(calls)).toHaveLength(1)
   })
 
@@ -473,7 +473,7 @@ describe('the protected page is remounted exactly when the identity changes', ()
     const user = userEvent.setup()
     renderApp('/documents')
     await pageLoaded(calls)
-    await user.type(screen.getByLabelText('Filename'), 'half-typed')
+    await user.type(screen.getByLabelText('Description'), 'half-typed')
 
     act(() => {
       setToken('has space') // refused: not a token, so not a new identity
@@ -487,7 +487,7 @@ describe('the protected page is remounted exactly when the identity changes', ()
       )
     })
 
-    expect(screen.getByLabelText('Filename')).toHaveValue('half-typed')
+    expect(screen.getByLabelText('Description')).toHaveValue('half-typed')
     expect(listRequests(calls)).toHaveLength(1)
     expect(localStorage.getItem('access_token')).toBe('tok-A')
   })

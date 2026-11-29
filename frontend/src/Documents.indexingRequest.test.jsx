@@ -18,7 +18,6 @@ import {
 import Documents from './Documents'
 
 vi.mock('./api', () => ({
-  createDocument: vi.fn(),
   deleteDocument: vi.fn(),
   getDocument: vi.fn(),
   getIndexingStatus: vi.fn(),
@@ -598,5 +597,70 @@ describe('accessibility and StrictMode', () => {
     expect(await screen.findByText('Index status: Waiting to be indexed')).toBeInTheDocument()
     expect(requestDocumentIndexing).toHaveBeenCalledTimes(1)
     expect(requestDocumentIndexing.mock.calls[0][1].signal.aborted).toBe(false)
+  })
+})
+
+describe('searchable after a request', () => {
+  it('an already_indexed answer to a click reads that one document and shows "Index ready"', async () => {
+    answerStatuses({ 1: NOT_QUEUED })
+    requestDocumentIndexing.mockResolvedValue(reply(1, 'already_indexed', {}))
+    getDocument.mockResolvedValue(row(1, 'completed', { searchable: true }))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+    const user = userEvent.setup()
+    render(<Documents />)
+
+    await user.click(await screen.findByRole('button', { name: 'Index now (file1.txt)' }))
+
+    expect(await screen.findByText('Index ready')).toBeInTheDocument()
+    expect(getDocument).toHaveBeenCalledTimes(1)
+    expect(getDocument).toHaveBeenCalledWith(1)
+    expect(listDocuments).toHaveBeenCalledTimes(1)
+  })
+
+  it('a queued answer is not terminal: nothing is read again and there is no badge', async () => {
+    answerStatuses({ 1: NOT_QUEUED })
+    requestDocumentIndexing.mockResolvedValue(reply(1, 'queued', PENDING))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: false })])
+    const user = userEvent.setup()
+    render(<Documents />)
+
+    await user.click(await screen.findByRole('button', { name: 'Index now (file1.txt)' }))
+
+    expect(await screen.findByText('Index status: Waiting to be indexed')).toBeInTheDocument()
+    expect(getDocument).not.toHaveBeenCalled()
+    expect(screen.queryByText('Index ready')).not.toBeInTheDocument()
+  })
+})
+
+describe('searchable: an older read never overwrites a newer one', () => {
+  it('outcome A is asked about, then outcome B; B answers first, A answers later and is discarded', async () => {
+    // A: failed, attempt 1. The row says true, so A (expects false) disagrees and starts read 1.
+    const FAILED_A = { ...FAILED, indexing_attempt: 1 }
+    // B: failed again, attempt 2 (a new outcome with a new key). The row still says true, so read 2.
+    const FAILED_B = { ...FAILED, indexing_attempt: 2 }
+    const readA = deferred()
+    const readB = deferred()
+    getDocument.mockReturnValueOnce(readA.promise).mockReturnValueOnce(readB.promise)
+    answerStatuses({ 1: FAILED_A })
+    requestDocumentIndexing.mockResolvedValue(reply(1, 'queued', FAILED_B))
+    listDocuments.mockResolvedValue([row(1, 'completed', { searchable: true })])
+    const user = userEvent.setup()
+    render(<Documents />)
+
+    expect(await screen.findByText('Index ready')).toBeInTheDocument()
+    await user.click(await screen.findByRole('button', { name: 'Retry indexing (file1.txt)' }))
+    await settle()
+    expect(getDocument).toHaveBeenCalledTimes(2)
+
+    // B answers first: searchable is false, so the badge goes away.
+    await act(async () => readB.resolve(row(1, 'completed', { searchable: false })))
+    expect(screen.queryByText('Index ready')).not.toBeInTheDocument()
+
+    // A answers last with the opposite value; it is stale and must not bring the badge back.
+    await act(async () => readA.resolve(row(1, 'completed', { searchable: true })))
+    await settle()
+
+    expect(screen.queryByText('Index ready')).not.toBeInTheDocument()
+    expect(getDocument).toHaveBeenCalledTimes(2)
   })
 })
