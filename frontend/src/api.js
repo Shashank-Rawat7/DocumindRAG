@@ -246,8 +246,24 @@ export function register(email, password) {
   })
 }
 
-export function listDocuments() {
-  return request('/documents', { auth: true })
+// One page of the user's documents, ordered by id (oldest first), as a bare array. The server's
+// own default page is only 10 documents, so a caller that wants them all asks page by page with
+// skip and limit (at most 100). Without arguments no query string is sent.
+export function listDocuments({ skip, limit } = {}) {
+  const query = new URLSearchParams()
+
+  if (skip !== undefined) {
+    query.set('skip', String(skip))
+  }
+
+  if (limit !== undefined) {
+    query.set('limit', String(limit))
+  }
+
+  const text = query.toString()
+  const suffix = text === '' ? '' : `?${text}`
+
+  return request(`/documents${suffix}`, { auth: true })
 }
 
 export function getDocument(documentId) {

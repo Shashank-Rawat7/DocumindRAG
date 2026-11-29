@@ -45,12 +45,26 @@ const doc = (id, filename) => ({
   processing_status: null,
 })
 
+// A request for the document list, whichever page it asks for.
+const isListRequest = (call) => call.method === 'GET' && call.path.split('?')[0] === '/documents'
+
+// The page of the list that a request asks for. The defaults are the server's own.
+function pageOf(documents, path) {
+  const query = new URLSearchParams(path.split('?')[1])
+  const skip = Number(query.get('skip') ?? 0)
+  const limit = Number(query.get('limit') ?? 10)
+
+  return documents.slice(skip, skip + limit)
+}
+
 // Lists the documents of whoever's token is sent.
 function documentsFor(byToken) {
   return (call) => {
-    if (call.path === '/documents' && call.method === 'GET') {
+    if (isListRequest(call)) {
       const documents = byToken[call.auth?.replace('Bearer ', '')]
-      return documents ? jsonResponse(documents) : jsonResponse({ detail: 'Invalid token' }, 401)
+      return documents
+        ? jsonResponse(pageOf(documents, call.path))
+        : jsonResponse({ detail: 'Invalid token' }, 401)
     }
 
     return jsonResponse({ detail: 'Not found' }, 404)
@@ -72,7 +86,7 @@ function renderApp(initialEntry) {
 }
 
 const where = () => screen.getByTestId('location').textContent
-const listRequests = (calls) => calls.filter((call) => call.path === '/documents' && call.method === 'GET')
+const listRequests = (calls) => calls.filter(isListRequest)
 
 // What another tab's write looks like to this tab.
 function remoteChange(newValue) {

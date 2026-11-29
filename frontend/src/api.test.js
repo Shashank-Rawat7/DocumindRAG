@@ -597,3 +597,26 @@ describe('a login response without a valid token', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 })
+
+describe('listDocuments paging', () => {
+  async function requestedUrl(...args) {
+    const api = await loadApi()
+    localStorage.setItem('access_token', 'tok-abc')
+    const fetchStub = stubFetch(jsonResponse([]))
+
+    await api.listDocuments(...args)
+
+    expect(fetchStub).toHaveBeenCalledTimes(1)
+    return fetchStub.mock.calls[0][0].replace(api.API_BASE_URL, '')
+  }
+
+  it.each([
+    ['both, first page', { skip: 0, limit: 100 }, '/documents?skip=0&limit=100'],
+    ['both, a later page', { skip: 900, limit: 100 }, '/documents?skip=900&limit=100'],
+    ['skip only', { skip: 10 }, '/documents?skip=10'],
+    ['limit only', { limit: 100 }, '/documents?limit=100'],
+    ['an empty object', {}, '/documents'],
+  ])('sends %s as the query string', async (_name, page, expected) => {
+    expect(await requestedUrl(page)).toBe(expected)
+  })
+})

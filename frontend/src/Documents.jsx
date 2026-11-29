@@ -62,6 +62,65 @@ function isActiveStatus(status) {
   return ACTIVE_STATUSES.includes(status)
 }
 
+// The list is read page by page, in the server's order (ascending id), until a page comes back
+// short. 100 is the largest page the backend accepts. The page cap bounds the work: because the
+// order is oldest first, a longer library shows its OLDEST documents only.
+const DOCUMENT_PAGE_SIZE = 100
+const MAX_DOCUMENT_PAGES = 10
+
+const LIST_CAP_NOTE =
+  'This page loads at most 1,000 documents, starting with the oldest. Additional documents may ' +
+  'exist but not be listed, and a newly uploaded document may disappear from this list after a ' +
+  'refresh.'
+
+// One row for each id, in ascending id order. Where both lists hold an id, `preferred` wins.
+function mergeById(preferred, others) {
+  const rows = new Map()
+
+  for (const document of [...others, ...preferred]) {
+    rows.set(document.id, document)
+  }
+
+  return [...rows.values()].sort((a, b) => a.id - b.id)
+}
+
+// The loaded pages together with the rows already on the page, which can only be uploads that
+// finished while the pages were being read. The loaded row replaces a local one that is still being
+// extracted (it was read no earlier). A local row whose extraction has finished is kept: polling
+// has moved it on, and the page holding that id may have been read before that.
+function mergeLoaded(loaded, local) {
+  const finished = local.filter((document) => !isActiveStatus(document.processing_status))
+
+  return mergeById(finished, mergeById(loaded, local))
+}
+
+// Reads the pages one after another. `isCurrent` turns false when the page is left or a newer load
+// replaces this one: then no further page is requested and the answer is null. A failed page
+// throws, so the pages read before it are dropped: a partial list is never returned.
+async function loadAllDocuments(isCurrent) {
+  const loaded = []
+
+  for (let page = 0; page < MAX_DOCUMENT_PAGES; page += 1) {
+    const received = await listDocuments({
+      skip: page * DOCUMENT_PAGE_SIZE,
+      limit: DOCUMENT_PAGE_SIZE,
+    })
+
+    if (!isCurrent()) {
+      return null
+    }
+
+    loaded.push(...received)
+
+    if (received.length < DOCUMENT_PAGE_SIZE) {
+      return { documents: loaded, capped: false }
+    }
+  }
+
+  // Every allowed page was full, so there may be more documents than were read.
+  return { documents: loaded, capped: true }
+}
+
 // Shows the extraction status of one document and, for a failed one, why it failed.
 function ProcessingStatus({ status, error }) {
   if (status === null || status === undefined) {
@@ -171,8 +230,15 @@ function Documents() {
   const [updating, setUpdating] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
-  const [error, setError] = useState('')
+  // Two separate failures. listError means there is no list to show (the page offers Reload);
+  // actionError is a failed edit or delete, shown while the list stays where it is.
+  const [listError, setListError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [success, setSuccess] = useState('')
+
+  // listCapped: the page cap was reached. loadAttempt: raised by Reload to run the load again.
+  const [listCapped, setListCapped] = useState(false)
+  const [loadAttempt, setLoadAttempt] = useState(0)
 
   const [editingDocument, setEditingDocument] = useState(null)
   const [editFilename, setEditFilename] = useState('')
@@ -209,28 +275,41 @@ function Documents() {
     .join(',')
 
   useEffect(() => {
-        const fetchDocuments = async () => {
-            setLoading(true)
+    // This run's own flag: the cleanup turns it off when the page is left, when Reload starts a
+    // newer load, or when React replays the effect. An obsolete run changes nothing.
+    let current = true
 
-            try {
-            const data = await listDocuments()
+    const fetchDocuments = async () => {
+      try {
+        const result = await loadAllDocuments(() => current)
 
-            setDocuments(data)
-            setError('')
-            } catch (err) {
-            // Cancelled on purpose (the session ended): not a failure to show.
-            if (isAbortError(err)) {
-                return
-            }
-
-            setError(err.message)
-            } finally {
-            setLoading(false)
-            }
+        if (result === null) {
+          return
         }
 
-        fetchDocuments()
-    }, [])
+        setDocuments((previousDocuments) => mergeLoaded(result.documents, previousDocuments))
+        setListCapped(result.capped)
+      } catch (err) {
+        // Cancelled on purpose or refused with a 401 (the session has ended and the app is moving
+        // to the login page): not a failure to show.
+        if (!current || isAbortError(err) || err.status === 401) {
+          return
+        }
+
+        setListError(err.message)
+      } finally {
+        if (current) {
+          setLoading(false)
+        }
+      }
+    }
+
+    fetchDocuments()
+
+    return () => {
+      current = false
+    }
+  }, [loadAttempt])
 
   useEffect(() => {
     if (activePollingKey === '') {
@@ -348,6 +427,18 @@ function Documents() {
     }
   }, [activePollingKey])
 
+  // Starts the list again from the first page, with nothing left over from the failed attempt.
+  const handleReload = () => {
+    failureCountsRef.current.clear()
+    setStoppedPollingIds([])
+    setStatusNote('')
+    setDocuments([])
+    setListCapped(false)
+    setListError('')
+    setLoading(true)
+    setLoadAttempt((previousAttempt) => previousAttempt + 1)
+  }
+
   const handleUploadDocument = async (event) => {
     event.preventDefault()
 
@@ -366,10 +457,9 @@ function Documents() {
     try {
       const data = await uploadDocument(file, uploadDescription)
 
-      setDocuments((previousDocuments) => [
-        ...previousDocuments,
-        data,
-      ])
+      // The list may already hold this document (a page read after it was stored): that row
+      // stays, so the document is never shown twice.
+      setDocuments((previousDocuments) => mergeById(previousDocuments, [data]))
 
       setFile(null)
       setUploadDescription('')
@@ -412,14 +502,14 @@ function Documents() {
 
             setEditingDocument(null)
             setSuccess('Document updated successfully!')
-            setError('')
+            setActionError('')
         } catch (err) {
             // Cancelled on purpose (the session ended): not a failure to show.
             if (isAbortError(err)) {
                 return
             }
 
-            setError(err.message)
+            setActionError(err.message)
         } finally {
             setUpdating(false)
         }
@@ -445,14 +535,14 @@ function Documents() {
       )
     )
 
-    setError('')
+    setActionError('')
   } catch (err) {
     // Cancelled on purpose (the session ended): not a failure to show.
     if (isAbortError(err)) {
       return
     }
 
-    setError(err.message)
+    setActionError(err.message)
   } finally {
     setDeleting(false)
   }
@@ -505,10 +595,20 @@ function Documents() {
 
     {loading && <p>Loading documents...</p>}
     {success && <p>{success}</p>}
-    {error && <p>{error}</p>}
-
-    {!loading && !error && (
+    {listError && (
       <div>
+        <p>{listError}</p>
+        <button type="button" onClick={handleReload}>
+          Reload
+        </button>
+      </div>
+    )}
+    {actionError && <p>{actionError}</p>}
+
+    {!loading && !listError && (
+      <div>
+        {listCapped && <p>{LIST_CAP_NOTE}</p>}
+
         {documents.map((document) => (
           <div key={document.id}>
 

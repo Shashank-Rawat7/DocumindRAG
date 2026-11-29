@@ -341,7 +341,7 @@ test.describe('F1.9.3b smoke: S1a, S1b, S1c, S2, S3, S6', () => {
     await page.getByLabel('Email', { exact: true }).fill(config.emails.c)
     await fillSecret(page.getByLabel('Password', { exact: true }), config.password, 'password')
     const firstDocumentList = page.waitForResponse(
-      (response) => response.request().method() === 'GET' && response.url() === `${API_BASE}/documents`,
+      (response) => response.request().method() === 'GET' && response.url() === `${API_BASE}/documents?skip=0&limit=100`,
     )
     // If the test fails before this is awaited, the rejection must not surface on its own.
     firstDocumentList.catch(() => {})
