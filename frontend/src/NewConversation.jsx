@@ -9,10 +9,14 @@ import AskForm from './AskForm'
 //
 // On an answer the page goes to the new conversation (replacing this page in the history, so Back
 // does not return to an empty question box), and that page loads the stored messages itself.
+//
+// An answer that arrived while the user was somewhere else does not move them: when they come back
+// here, it is offered as a link.
 function NewConversation() {
   const navigate = useNavigate()
 
-  // Kept only so that a link is still there if the navigation does not take place.
+  // The conversation to link to: one answered while the user was away, or (briefly) one the page
+  // is navigating to, so that a link is still there if the navigation does not take place.
   const [answeredId, setAnsweredId] = useState(null)
 
   const handleAnswered = (response) => {
@@ -28,7 +32,13 @@ function NewConversation() {
 
       <h1>New conversation</h1>
 
-      <AskForm conversationId={null} onAnswered={handleAnswered} />
+      <AskForm
+        conversationId={null}
+        onAnswered={handleAnswered}
+        onRetainedAnswer={(response) => setAnsweredId(response.conversation_id)}
+        // A new question: the link to an earlier answer goes.
+        onPendingChange={(question) => question !== null && setAnsweredId(null)}
+      />
 
       {answeredId !== null && (
         <p>

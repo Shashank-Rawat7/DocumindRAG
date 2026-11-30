@@ -1,6 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from 'react'
 
-import { askQuestion } from './api'
 import { isAbortError } from './apiErrors'
 import {
   MAX_STORED_QUESTION_LENGTH,
@@ -29,6 +28,7 @@ import {
   questionProblem,
   unexpectedResponseMessage,
 } from './conversationData'
+import { consumePendingAsk, readPendingAsk, startPendingAsk, usePendingAsk } from './pendingAsks'
 import { getToken, onSessionEnd } from './session'
 
 // The key binding held in a saved draft, if it belongs to this conversation.
@@ -39,8 +39,6 @@ function bindingFrom(saved, conversationId) {
 
   return { key: saved.key, question: saved.keyQuestion, conversationId }
 }
-
-const isPositiveInteger = (value) => Number.isInteger(value) && value > 0
 
 // Stores the question text and the binding held now (binding may be null), and whether the
 // new-attempt offer is showing for it. True only if it was stored and read back.
@@ -56,8 +54,15 @@ function writeDraft(scope, owner, question, held, offer = false) {
 
 // The question box of a conversation (conversationId) or of a conversation that does not exist yet
 // (conversationId null). The page that renders it decides what an answer means (`onAnswered`).
-// `onPendingChange`, if given, is told the question when it is sent and null when that request is
-// over (before `onAnswered`), so a page can show the question while it waits.
+// `onPendingChange`, if given, is told the question when it is sent and null when its result is
+// handed over (before `onAnswered`).
+//
+// The request itself is tracked outside this component (pendingAsks.js), so leaving the page does
+// not lose it: a form for the same conversation shows it as waiting, and takes its result once.
+// A result is taken only while `ready` is true, which a page sets to false while it cannot show
+// one. `onRetainedAnswer`, if given, is called instead of `onAnswered` for an answer that had
+// already arrived when this form appeared. `getAfterSeq`, if given, is asked at sending time for
+// the seq of the last message on screen.
 //
 // One request at a time, and one idempotency key per page: the key of the newest request that has
 // no final answer yet, bound to the exact question and conversation it was sent with. Pressing
@@ -68,7 +73,15 @@ function writeDraft(scope, owner, question, held, offer = false) {
 // The key and its question are saved to this tab's sessionStorage BEFORE every request is sent,
 // and nothing is sent if that save fails, so a refresh while a request is on its way never loses
 // the key that makes a retry safe.
-function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
+function AskForm({
+  conversationId,
+  onAnswered,
+  onRetainedAnswer,
+  onNotFound,
+  onPendingChange,
+  getAfterSeq,
+  ready = true,
+}) {
   const scope = conversationId === null ? 'new' : conversationId
   const inputId = useId()
 
@@ -86,15 +99,23 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
   // every draft goes, as before. This user's own draft, restored or not, is never touched.
   const [cleaned, setCleaned] = useState(false)
 
-  // A draft saved when an earlier session of this same user expired, if there is one.
+  // The request of this conversation that is waiting, or finished and not yet taken.
+  const tracked = usePendingAsk(scope, owner)
+  const pending = tracked !== null
+
+  // What was tracked when this form appeared, and the draft saved for this conversation (by an
+  // earlier request, or when an earlier session of this same user expired), if there is one.
+  const [initial] = useState(() => readPendingAsk(scope, owner))
   const [saved] = useState(() => readDraft(scope, owner))
 
-  const [text, setText] = useState(saved === null ? '' : saved.question)
-  const [binding, setBinding] = useState(() => bindingFrom(saved, conversationId))
-  const [pending, setPending] = useState(false)
+  const [text, setText] = useState(() => initial?.text ?? saved?.question ?? '')
+  const [binding, setBinding] = useState(
+    () => initial?.binding ?? bindingFrom(saved, conversationId),
+  )
   const [error, setError] = useState('')
   const [notice, setNotice] = useState(() => {
-    if (saved === null) {
+    // A tracked request speaks for itself: nothing was "restored".
+    if (initial !== null || saved === null) {
       return ''
     }
 
@@ -103,41 +124,32 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
 
   // Only picks the wording of a repeated server error. It is never read when deciding about the
   // key.
-  const [serverErrorCount, setServerErrorCount] = useState(0)
+  const [serverErrorCount, setServerErrorCount] = useState(initial?.serverErrorCount ?? 0)
 
   // True after a generic HTTP 500: the form then also offers "Start a new attempt anyway". Never
   // read when deciding about the key; clicking the action is the only thing that makes a new key
   // for an unchanged question.
   // It is restored only together with the key binding it was saved with.
   const [newAttemptOffered, setNewAttemptOffered] = useState(
-    () => bindingFrom(saved, conversationId) !== null && saved.newAttemptOffer === true,
+    () =>
+      initial === null &&
+      bindingFrom(saved, conversationId) !== null &&
+      saved.newAttemptOffer === true,
   )
-
-  const pendingRef = useRef(false)
-  const aliveRef = useRef(false)
 
   // True while storage holds an entry for this form's scope that this form restored (or has
   // since written). Restoring never deletes the entry, so a refresh restores it again; the entry
   // is only replaced (every submit, an expiry) or removed (a final answer, logout, a replaced
-  // session, another user). Leaving the page does not remove it either: see the policy note on
-  // the unmount effect below.
+  // session, another user). Leaving the page does not remove it either: see the navigation
+  // policy note below.
   const storedRef = useRef(saved !== null)
 
   // What the session-end listener needs, refreshed after every render.
-  const latestRef = useRef({ text, binding, newAttemptOffered })
+  const latestRef = useRef({ text, binding, newAttemptOffered, tracked })
 
   useEffect(() => {
-    latestRef.current = { text, binding, newAttemptOffered }
+    latestRef.current = { text, binding, newAttemptOffered, tracked }
   })
-
-  useEffect(() => {
-    aliveRef.current = true
-
-    return () => {
-      // The page was left (or React replays the effect): an answer still on its way is ignored.
-      aliveRef.current = false
-    }
-  }, [])
 
   useLayoutEffect(() => {
     purgeForeignDrafts(owner)
@@ -150,9 +162,9 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
   }, [owner])
 
   // Navigation policy (deliberate): leaving this page, by a link or the back button, keeps whatever
-  // is stored. A stored draft exists only because a session expired with an unsent or unresolved
-  // question; it stays until that question gets a final answer, the user logs out, the session is
-  // replaced, another user signs in (see the owner above), or the tab is closed (sessionStorage).
+  // is stored. A stored draft is an unsent question or an unresolved request; it stays until that
+  // question gets a final answer, the user logs out, the session is replaced, another user signs
+  // in (see the owner above), or the tab is closed (sessionStorage).
   // Typing without submitting does not rewrite it; only the next expiry or a submit does. A draft
   // that was restored is not deleted when it is restored, so a refresh restores it again.
 
@@ -165,7 +177,25 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
           return
         }
 
-        const { text: current, binding: held, newAttemptOffered: offered } = latestRef.current
+        const latest = latestRef.current
+        const { text: current } = latest
+        let { binding: held, newAttemptOffered: offered } = latest
+        // A result that arrived but that this page could not show yet (it was not ready).
+        const outcome = latest.tracked?.outcome ?? null
+
+        if (outcome !== null) {
+          // An answered question is not saved again: there is nothing left to send.
+          if (outcome.type === 'answered') {
+            return
+          }
+
+          if (outcome.type === 'uncertain_failure') {
+            offered = allowsNewAttempt(outcome.error)
+          } else if (outcome.type !== 'unexpected') {
+            // Final for its key: only the text is kept.
+            held = null
+          }
+        }
 
         if (current.trim() === '' && held === null) {
           // Nothing left to keep. If an entry was restored earlier it describes a question the
@@ -187,26 +217,32 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
   const trimmed = normalizeQuestion(text)
   const showWarning = binding !== null && trimmed !== binding.question
 
+  // The request is finished with. Its saved draft was already removed by pendingAsks.js, which
+  // checks that it is still this request's.
   function discardBinding() {
     setBinding(null)
     setNewAttemptOffered(false)
-    clearDraft(scope)
     storedRef.current = false
   }
 
-  function handleAnswer(response, question) {
-    if (response?.status === 'answered' && isPositiveInteger(response.conversation_id)) {
+  function handleAnswer({ type, response }, question, retained) {
+    if (type === 'answered') {
       discardBinding()
       setText('')
       setError('')
       setNotice('')
       setServerErrorCount(0)
       setNewAttemptOffered(false)
-      onAnswered?.(response, question)
+
+      if (retained && onRetainedAnswer) {
+        onRetainedAnswer(response, question)
+      } else {
+        onAnswered?.(response, question)
+      }
       return
     }
 
-    if (response?.status === 'no_answer') {
+    if (type === 'no_answer') {
       // Final for this question: nothing was stored. The question stays in the box.
       discardBinding()
       setError('')
@@ -225,8 +261,7 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
     setError(unexpectedResponseMessage(conversationId))
   }
 
-  // sentBinding and sentText are what the failed request was sent with.
-  function handleFailure(err, serverErrorCountBefore, sentBinding, sentText) {
+  function handleFailure(err, serverErrorCountBefore) {
     // The session ended (this tab logged out or the token expired) or this request belongs to an
     // old session: the page is about to go away and the user is told by the login page, not here.
     if (isAbortError(err)) {
@@ -255,27 +290,48 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
 
     setServerErrorCount(count)
 
-    const offer = allowsNewAttempt(err)
-
-    setNewAttemptOffered(offer)
+    setNewAttemptOffered(allowsNewAttempt(err))
     setError(failure.message)
-
-    if (offer) {
-      // Saved next to the key so a refresh can offer it again. If this write fails the page keeps
-      // showing the offer, and the entry written before sending (key, offer false) is untouched
-      // (saveDraft puts the old value back), so a refresh still allows the same-key retry.
-      if (writeDraft(scope, owner, sentText, sentBinding, true)) {
-        storedRef.current = true
-      }
-    }
   }
+
+  // Takes the result of the tracked request, once, as soon as the page can show it.
+  const deliver = useEffectEvent((finished) => {
+    if (!consumePendingAsk(finished)) {
+      return
+    }
+
+    const { outcome, question } = finished
+
+    onPendingChange?.(null)
+
+    // The box shows what was sent: it was read-only from then on.
+    setText(finished.text)
+    setBinding(finished.binding)
+
+    if (outcome.type === 'final_failure' || outcome.type === 'uncertain_failure') {
+      handleFailure(outcome.error, finished.serverErrorCount)
+    } else {
+      // The same entry as when this form appeared: it had finished before.
+      handleAnswer(outcome, question, finished === initial)
+    }
+  })
+
+  useEffect(() => {
+    if (cleaned && ready && tracked !== null && tracked.outcome !== null) {
+      // A deliberate state change in an effect: the result belongs to a store outside React, and
+      // may be taken only by a page that is on screen and ready (never during a render, which
+      // React may run twice or throw away).
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      deliver(tracked)
+    }
+  }, [cleaned, ready, tracked])
 
   // newAttempt is true only for the "Start a new attempt anyway" action: the same question is sent
   // under a NEW key. It goes through the same guards as a normal submit.
-  async function submit(newAttempt = false) {
-    // The ref closes the gap before React has re-rendered the disabled button: a second click or
-    // Enter in that moment finds it set.
-    if (pendingRef.current || problem !== null) {
+  function submit(newAttempt = false) {
+    // The registry is asked, not the rendered state, which closes the gap before React has
+    // re-rendered the disabled button: a second click or Enter in that moment finds the entry.
+    if (readPendingAsk(scope, owner) !== null || problem !== null) {
       return
     }
 
@@ -302,41 +358,21 @@ function AskForm({ conversationId, onAnswered, onNotFound, onPendingChange }) {
 
     // A new key starts a new count of server errors; a reused key continues it.
     const countBefore = next.reused ? serverErrorCount : 0
-    const sentText = text
-
-    pendingRef.current = true
-    setPending(true)
     setError('')
     setNotice('')
     setNewAttemptOffered(false)
     setBinding(next.binding)
     onPendingChange?.(trimmed)
 
-    let response = null
-    let failure = null
-    let failed = false
-
-    try {
-      response = await askQuestion(trimmed, conversationId, next.key)
-    } catch (err) {
-      failed = true
-      failure = err
-    }
-
-    pendingRef.current = false
-
-    if (!aliveRef.current) {
-      return
-    }
-
-    setPending(false)
-    onPendingChange?.(null)
-
-    if (failed) {
-      handleFailure(failure, countBefore, next.binding, sentText)
-    } else {
-      handleAnswer(response, trimmed)
-    }
+    startPendingAsk({
+      scope,
+      owner,
+      binding: next.binding,
+      text,
+      question: trimmed,
+      afterSeq: getAfterSeq?.() ?? 0,
+      serverErrorCount: countBefore,
+    })
   }
 
   const handleSubmit = (event) => {

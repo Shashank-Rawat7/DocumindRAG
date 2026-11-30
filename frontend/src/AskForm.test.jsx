@@ -21,6 +21,7 @@ import {
   describeFailure,
   newAttemptWarning,
 } from './conversationData'
+import { clearPendingAsks } from './pendingAsks'
 import { endSession, logout, setSessionExpiredHandler, setToken } from './session'
 
 vi.mock('./api', () => ({ askQuestion: vi.fn() }))
@@ -1407,19 +1408,34 @@ describe('what happens to an unsent question when the session ends', () => {
 })
 
 describe('leaving while a question is being asked', () => {
-  it('an answer that arrives after the page was left is ignored', async () => {
+  it('keeps an answer that arrives after the page was left and delivers it once, on return', async () => {
     const pending = deferred()
     vi.mocked(askQuestion).mockReturnValue(pending.promise)
-    const { onAnswered, unmount } = renderForm()
+    const first = renderForm()
 
     type('Q')
     fireEvent.click(askButton())
-    unmount()
+    first.unmount()
     await act(async () => pending.resolve(ANSWERED))
 
-    expect(onAnswered).not.toHaveBeenCalled()
-    // The request had no final answer for this page, so its key stays saved for a safe retry.
-    expect(readDraft(12, 'a@example.com')).toMatchObject({ question: 'Q', keyQuestion: 'Q' })
+    // Nothing reaches the page that was left, and the answered request is no longer saved.
+    expect(first.onAnswered).not.toHaveBeenCalled()
+    expect(readDraft(12, 'a@example.com')).toBeNull()
+
+    const second = renderForm()
+    await settle()
+
+    expect(second.onAnswered).toHaveBeenCalledTimes(1)
+    expect(second.onAnswered).toHaveBeenCalledWith(ANSWERED, 'Q')
+    expect(box()).toHaveValue('')
+    expect(box()).not.toHaveAttribute('readonly')
+    expect(askQuestion).toHaveBeenCalledTimes(1)
+
+    second.unmount()
+    const third = renderForm()
+    await settle()
+
+    expect(third.onAnswered).not.toHaveBeenCalled()
   })
 
   it('a failure that arrives after the page was left is ignored', async () => {
@@ -1654,7 +1670,9 @@ describe('the request is saved before it is sent', () => {
       fireEvent.click(askButton())
       const key = sentKeys()[0]
 
-      const second = refresh(first)
+      first.unmount()
+      clearPendingAsks() // a refresh loses everything held in memory
+      const second = renderForm()
       await settle()
 
       expect(box()).toHaveValue('Q')

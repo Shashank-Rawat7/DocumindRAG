@@ -5,6 +5,7 @@ import { getConversation, listMessages } from './api'
 import { isAbortError } from './apiErrors'
 import AnswerText from './AnswerText'
 import AskForm from './AskForm'
+import { ownerOf } from './askDraft'
 import CitationSource from './CitationSource'
 import {
   MESSAGE_PAGE_SIZE,
@@ -15,6 +16,8 @@ import {
   parseConversationId,
   reconcileAnswered,
 } from './conversationData'
+import { usePendingAsk } from './pendingAsks'
+import { getToken } from './session'
 import { useCitationSource } from './useCitationSource'
 
 // One text for every "not yours or not there" case (a foreign conversation, a missing one, a
@@ -161,16 +164,20 @@ function ConversationView({ conversationId }) {
   const { reset: resetCitation } = citation
 
   // The state as of the last render, for an answer that arrives later: its handler must judge the
-  // pair against what is on screen NOW, not against the render that sent the question.
+  // pair against what is on screen NOW, not against the render that sent the question. A layout
+  // effect, so that it is current before the question box (a child) hands over a result that was
+  // waiting for this page to be ready.
   const stateRef = useRef(state)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     stateRef.current = state
   })
 
-  // The question that was sent and is still waiting for its answer, or null. It is kept apart from
-  // the stored messages, so reloading them cannot lose it.
-  const [pending, setPending] = useState(null)
+  // The question that was sent and whose result this page has not taken yet, or null. It is kept
+  // apart from the stored messages, so reloading them cannot lose it, and outside this page, so
+  // leaving cannot either.
+  const [owner] = useState(() => ownerOf(getToken()))
+  const pending = usePendingAsk(conversationId, owner)
 
   // Scrolling. Whoever is about to change the messages decides, while the old ones are still on
   // screen, whether the page should then move to the newest; the layout effect below does it once.
@@ -302,17 +309,17 @@ function ConversationView({ conversationId }) {
     }
   }
 
-  // The question box reports the question it has just sent, and null once that request is over.
+  // The question box reports the question it is about to send, and null once it has the result.
   const handlePendingChange = (question) => {
-    if (question === null) {
-      setPending(null)
-      return
+    if (question !== null) {
+      // The reader has just sent it, so the page moves to it.
+      followRef.current = true
     }
-
-    // The reader has just sent it, so the page moves to it.
-    followRef.current = true
-    setPending({ question, afterSeq: stateRef.current.items.at(-1)?.seq ?? 0 })
   }
+
+  // Asked by the question box when it sends: only a stored message after this one can be the
+  // question it is sending.
+  const lastShownSeq = () => stateRef.current.items.at(-1)?.seq ?? 0
 
   // The server says the conversation is gone: same neutral page as for a conversation never there.
   // The page stays mounted (so does the citation hook): its open source and request end here.
@@ -446,6 +453,8 @@ function ConversationView({ conversationId }) {
           onAnswered={handleAnswered}
           onNotFound={handleAskNotFound}
           onPendingChange={handlePendingChange}
+          getAfterSeq={lastShownSeq}
+          ready={state.status === 'ready'}
         />
       </div>
 
