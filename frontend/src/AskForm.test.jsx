@@ -288,6 +288,74 @@ describe('while a question is being asked', () => {
   })
 })
 
+describe('when the page does not allow sending', () => {
+  const storedDrafts = () =>
+    Object.keys(sessionStorage)
+      .filter((key) => key.startsWith(DRAFT_PREFIX))
+      .map((key) => sessionStorage.getItem(key))
+
+  // Ways into the submit handler (a new attempt has its own test below). Nothing here is disabled
+  // and no event is intercepted, so only the handler's own check can stop the request.
+  const ways = [
+    ['submitting the form', () => fireEvent.submit(box().closest('form'))],
+    ['the Ask button', () => fireEvent.click(askButton())],
+    ['Ctrl+Enter', () => fireEvent.keyDown(box(), { key: 'Enter', ctrlKey: true })],
+    ['Cmd+Enter', () => fireEvent.keyDown(box(), { key: 'Enter', metaKey: true })],
+  ]
+
+  it.each(ways)('%s sends nothing, saves nothing and tells the page nothing', async (_name, send) => {
+    const onPendingChange = vi.fn()
+    const getAfterSeq = vi.fn(() => 0)
+    const canSubmit = vi.fn(() => false)
+    renderForm({ canSubmit, onPendingChange, getAfterSeq })
+    type('What is X?')
+
+    send()
+    await settle()
+
+    expect(canSubmit).toHaveBeenCalledTimes(1)
+    expect(askQuestion).not.toHaveBeenCalled()
+    expect(storedDrafts()).toEqual([])
+    expect(onPendingChange).not.toHaveBeenCalled()
+    expect(getAfterSeq).not.toHaveBeenCalled()
+    expect(box()).toHaveValue('What is X?')
+    expect(askButton()).toBeEnabled()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('"Start a new attempt anyway" sends nothing and leaves the failure as it was', async () => {
+    askQuestion.mockRejectedValueOnce(generic500())
+    let allowed = true
+    renderForm({ canSubmit: () => allowed })
+    await ask('What is X?')
+    const draftBefore = storedDrafts()
+    const messageBefore = screen.getByRole('alert').textContent
+    allowed = false
+
+    fireEvent.click(newAttemptButton())
+    await settle()
+
+    expect(askQuestion).toHaveBeenCalledTimes(1)
+    expect(storedDrafts()).toEqual(draftBefore)
+    expect(screen.getByRole('alert').textContent).toBe(messageBefore)
+    expect(newAttemptButton()).toBeInTheDocument()
+  })
+
+  it('asks each time, so the same form sends once the page allows it', async () => {
+    let allowed = false
+    renderForm({ canSubmit: () => allowed })
+    await ask('What is X?')
+    expect(askQuestion).not.toHaveBeenCalled()
+
+    // No new render: the answer is read at the moment of sending.
+    allowed = true
+    await ask()
+
+    expect(askQuestion).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('failures and the idempotency key', () => {
   it('a network failure keeps the question and the key, and says it may have been received', async () => {
     vi.mocked(askQuestion).mockRejectedValueOnce(networkError())

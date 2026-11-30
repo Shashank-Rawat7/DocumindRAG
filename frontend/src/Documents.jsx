@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   deleteDocument,
+  downloadDocument,
   getDocument,
   listDocuments,
   updateDocument,
@@ -8,6 +9,7 @@ import {
 } from './api'
 import { isAbortError } from './apiErrors'
 import { describeReadiness, isIndexReady } from './documentReadiness'
+import { downloadFile } from './downloadFile'
 import { actionLabelFor, OUTCOME_MESSAGES, QUEUED_RECOVERY_NOTE } from './indexingRequest'
 import { useIndexingRequests } from './useIndexingRequests'
 import { useSearchableRefresh } from './useSearchableRefresh'
@@ -234,6 +236,10 @@ function Documents() {
   const [updating, setUpdating] = useState(false)
   // The id of the document being deleted, or null. Only one deletion runs at a time.
   const [deletingId, setDeletingId] = useState(null)
+  // The id of the document being downloaded, or null. Only one download runs at a time. Its failure
+  // is kept apart from actionError, so a download never replaces the message of a save or delete.
+  const [downloadingId, setDownloadingId] = useState(null)
+  const [downloadError, setDownloadError] = useState('')
 
   // Two separate failures. listError means there is no list to show (the page offers Reload);
   // actionError is a failed edit or delete, shown while the list stays where it is.
@@ -273,6 +279,9 @@ function Documents() {
   const inFlightRef = useRef(new Set())
   // The number of the newest action (upload, save or delete). Only that action may write a message.
   const latestActionRef = useRef(0)
+  // Set from the click until the download has ended, so a second click before the page has rendered
+  // again cannot start a second request.
+  const downloadInFlightRef = useRef(false)
 
   // Documents that still need polling: extraction not finished and not given up on. The key is a
   // string so the effect below restarts only when this set changes, not on every render.
@@ -464,6 +473,7 @@ function Documents() {
     setNotice('')
     setActionError('')
     setUploadError('')
+    setDownloadError('')
 
     return () => latestActionRef.current === action
   }
@@ -625,6 +635,35 @@ function Documents() {
   }
 }
 
+  // A download changes nothing on the server, so it does not go through startAction(): it must not
+  // clear, or take over, the message of an upload, save or delete. A failure never removes the row,
+  // because a 404 can also mean that only the stored file is missing.
+  const handleDownloadDocument = async ({ id: documentId, filename }) => {
+    if (downloadInFlightRef.current) {
+      return
+    }
+
+    downloadInFlightRef.current = true
+    setDownloadingId(documentId)
+    setDownloadError('')
+
+    try {
+      const blob = await downloadDocument(documentId)
+
+      downloadFile(blob, filename)
+    } catch (err) {
+      // Cancelled on purpose (the session ended): not a failure to show.
+      if (isAbortError(err)) {
+        return
+      }
+
+      setDownloadError(`Could not download "${filename}". ${err.message}`)
+    } finally {
+      downloadInFlightRef.current = false
+      setDownloadingId(null)
+    }
+  }
+
   return (
   <div>
     <h1>My Documents</h1>
@@ -682,6 +721,7 @@ function Documents() {
       </div>
     )}
     {actionError && <p role="alert">{actionError}</p>}
+    {downloadError && <p role="alert">{downloadError}</p>}
 
     {!loading && !listError && (
       <div>
@@ -732,6 +772,15 @@ function Documents() {
 
             <button onClick={() => handleEdit(document)}>
                 Edit
+            </button>
+
+            <button
+                type="button"
+                aria-label={`${downloadingId === document.id ? 'Downloading' : 'Download'} ${document.filename}`}
+                onClick={() => handleDownloadDocument(document)}
+                disabled={downloadingId !== null || deletingId === document.id}
+                >
+                {downloadingId === document.id ? 'Downloading...' : 'Download'}
             </button>
 
             <button

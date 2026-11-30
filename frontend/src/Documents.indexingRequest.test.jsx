@@ -162,7 +162,7 @@ describe('which action each state gets', () => {
     render(<Documents />)
     await screen.findByText('Checking index status...')
 
-    expect(screen.queryByRole('button', { name: /file1\.txt/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /\(file1\.txt\)/ })).not.toBeInTheDocument()
   })
 
   it('the queued state says that requesting again is a recovery action', async () => {
@@ -261,7 +261,7 @@ describe('a click', () => {
 
     expect(await screen.findByText('Index status: Indexing in progress')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('Indexing is already in progress.')
-    expect(screen.queryByRole('button', { name: /file1\.txt/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /\(file1\.txt\)/ })).not.toBeInTheDocument()
   })
 
   it('already_indexed: its message, the status, and no button', async () => {
@@ -272,7 +272,7 @@ describe('a click', () => {
 
     expect(await screen.findByText('Index status: Indexed')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('This document is already indexed.')
-    expect(screen.queryByRole('button', { name: /file1\.txt/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /\(file1\.txt\)/ })).not.toBeInTheDocument()
   })
 
   it('never claims retrieval or guarantees', async () => {
@@ -520,7 +520,7 @@ describe('the document changes while a POST is in flight', () => {
 
     expect(screen.getByText('Status: Pending')).toBeInTheDocument()
     expect(screen.queryByText(/Index status/)).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /renamed\.txt|file1\.txt/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /\((renamed|file1)\.txt\)/ })).not.toBeInTheDocument()
     expect(screen.queryByText(QUEUED_NOTE)).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })

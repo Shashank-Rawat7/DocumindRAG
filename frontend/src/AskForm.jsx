@@ -62,7 +62,9 @@ function writeDraft(scope, owner, question, held, offer = false) {
 // A result is taken only while `ready` is true, which a page sets to false while it cannot show
 // one. `onRetainedAnswer`, if given, is called instead of `onAnswered` for an answer that had
 // already arrived when this form appeared. `getAfterSeq`, if given, is asked at sending time for
-// the seq of the last message on screen.
+// the seq of the last message on screen. `canSubmit`, if given, is asked at the start of every
+// submit (the button, Ctrl or Cmd with Enter, and a new attempt): false means nothing is sent and
+// nothing changes.
 //
 // One request at a time, and one idempotency key per page: the key of the newest request that has
 // no final answer yet, bound to the exact question and conversation it was sent with. Pressing
@@ -80,6 +82,7 @@ function AskForm({
   onNotFound,
   onPendingChange,
   getAfterSeq,
+  canSubmit,
   ready = true,
 }) {
   const scope = conversationId === null ? 'new' : conversationId
@@ -329,6 +332,12 @@ function AskForm({
   // newAttempt is true only for the "Start a new attempt anyway" action: the same question is sent
   // under a NEW key. It goes through the same guards as a normal submit.
   function submit(newAttempt = false) {
+    // The page may forbid sending for now. It is asked at this moment, not read from a rendered
+    // value, and before anything is saved or changed.
+    if (canSubmit?.() === false) {
+      return
+    }
+
     // The registry is asked, not the rendered state, which closes the gap before React has
     // re-rendered the disabled button: a second click or Enter in that moment finds the entry.
     if (readPendingAsk(scope, owner) !== null || problem !== null) {

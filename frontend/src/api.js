@@ -50,9 +50,20 @@ export const ASK_TIMEOUT_MS = 90_000
 // being left, say). Aborting it cancels this one request, which then fails as `aborted` exactly
 // like a request cancelled because the session ended. Public requests carry no abort signal, so
 // they ignore it.
+// `responseType: 'blob'` (the document download) returns a SUCCESSFUL body as a Blob, the browser's
+// object for raw file bytes, without reading it as text or JSON. A failed response is still read
+// and turned into an ApiError like any other, so an error body is never handed out as a file.
 async function request(
   path,
-  { method = 'GET', body, auth = false, headers: extraHeaders, timeoutMs, signal } = {},
+  {
+    method = 'GET',
+    body,
+    auth = false,
+    headers: extraHeaders,
+    timeoutMs,
+    signal,
+    responseType = 'json',
+  } = {},
 ) {
   // Extra headers (the Idempotency-Key of an ask) go in first, so Authorization and Content-Type,
   // which request() decides itself, can never be overridden by a caller.
@@ -130,11 +141,18 @@ async function request(
     }
 
     let response
-    let text
+    let text = ''
+    let blob = null
 
     try {
       response = await fetch(`${API_BASE_URL}${path}`, init)
-      text = await response.text()
+
+      // A body can be read only once, so which way is decided before reading it.
+      if (responseType === 'blob' && response.ok) {
+        blob = await response.blob()
+      } else {
+        text = await response.text()
+      }
     } catch {
       // fetch rejects only when no usable HTTP response arrived (or its body could not be read),
       // or when this client aborted the request because the session ended.
@@ -174,6 +192,10 @@ async function request(
       }
 
       throw apiErrorFrom(response.status, data)
+    }
+
+    if (blob !== null) {
+      return blob
     }
 
     // A successful response that has a body must be JSON; an empty one (204) returns null.
@@ -285,6 +307,15 @@ export function deleteDocument(documentId) {
   })
 }
 
+// The stored file of one document, as a Blob. It is fetched here, not through a plain link,
+// because the request needs the bearer header. Saving it is the caller's job (downloadFile.js).
+export function downloadDocument(documentId) {
+  return request(`/documents/${encodeURIComponent(documentId)}/download`, {
+    auth: true,
+    responseType: 'blob',
+  })
+}
+
 // Uploads one file as multipart form data. The field names (file, description) are the ones the
 // backend expects. No Content-Type is set here or in request(): the browser adds the multipart
 // header together with its boundary.
@@ -304,7 +335,7 @@ export function uploadDocument(file, description) {
   })
 }
 
-// ---- Conversations (read only) ------------------------------------------------------------
+// ---- Conversations -------------------------------------------------------------------------
 // The list endpoints page with skip/limit and answer with a bare array (no total). Callers ask
 // for one item more than they show; see conversationData.js.
 
@@ -318,6 +349,14 @@ export function listConversations(skip, limit) {
 
 export function getConversation(conversationId) {
   return request(`/conversations/${encodeURIComponent(conversationId)}`, { auth: true })
+}
+
+// Permanently deletes one conversation with its messages. Success is an empty 204 (null here).
+export function deleteConversation(conversationId) {
+  return request(`/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'DELETE',
+    auth: true,
+  })
 }
 
 export function listMessages(conversationId, skip, limit) {

@@ -1,7 +1,7 @@
-import { useEffect, useReducer, useRef } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useReducer, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 
-import { listConversations } from './api'
+import { deleteConversation, listConversations } from './api'
 import { isAbortError } from './apiErrors'
 import {
   CONVERSATION_PAGE_SIZE,
@@ -63,7 +63,12 @@ async function loadMore(dispatch, generation, offset) {
   }
 }
 
-// The user's conversations, newest activity first (the order the server sends). Read only.
+// Said when a deletion finds the conversation already gone: here, or on the conversation's own
+// page, which then sends the reader to this list with `conversationMissing` in the history state.
+const MISSING_MESSAGE = 'This conversation no longer exists.'
+
+// The user's conversations, newest activity first (the order the server sends). Each can be
+// deleted; the list is then read again from the first page.
 function Conversations() {
   const [state, dispatch] = useReducer(pagedReducer, 0, createPagedState)
 
@@ -74,6 +79,39 @@ function Conversations() {
   // Set from the moment "Load more" is clicked until its answer arrives, so a second click before
   // the page has re-rendered cannot start a second request.
   const moreInFlightRef = useRef(false)
+
+  // The id of the conversation being deleted, or null. Only one deletion runs at a time; the ref
+  // blocks a second one before the page has rendered again.
+  const [deletingId, setDeletingId] = useState(null)
+  const deleteInFlightRef = useRef(false)
+
+  const location = useLocation()
+  const navigate = useNavigate()
+  const arrivedFromMissing = location.state?.conversationMissing === true
+  const [deleteNotice, setDeleteNotice] = useState(() =>
+    arrivedFromMissing ? MISSING_MESSAGE : '',
+  )
+  const [deleteError, setDeleteError] = useState('')
+
+  // False once the page has been left: a late answer of a deletion then starts nothing.
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  // The explanation is for this one arrival. It is taken out of the history entry (same address,
+  // no new entry), so that a refresh or Back and Forward do not show it again.
+  useEffect(() => {
+    if (arrivedFromMissing) {
+      const { pathname, search, hash } = location
+      navigate({ pathname, search, hash }, { replace: true, state: null })
+    }
+  }, [arrivedFromMissing, location, navigate])
 
   useEffect(() => {
     let current = true
@@ -86,13 +124,64 @@ function Conversations() {
     }
   }, [])
 
-  const handleReload = () => {
+  // Starts the list again from the first page. The new generation makes every request that is
+  // still on its way obsolete, so none of them can put old rows back.
+  const startReload = () => {
     generationRef.current += 1
     moreInFlightRef.current = false
     const generation = generationRef.current
 
     dispatch({ type: 'reload', generation })
     loadFirstPage(dispatch, generation, ALWAYS_CURRENT)
+  }
+
+  // The Reload button: what was said about an earlier deletion no longer applies.
+  const handleReload = () => {
+    setDeleteNotice('')
+    setDeleteError('')
+    startReload()
+  }
+
+  // The list is reloaded, not edited in place: removing a row shifts the offsets of every later
+  // page, so "Load more" would otherwise skip a conversation.
+  const handleDelete = async (id) => {
+    if (deleteInFlightRef.current) {
+      return
+    }
+
+    if (!window.confirm(`Delete conversation #${id}? Its messages will be permanently deleted.`)) {
+      return
+    }
+
+    deleteInFlightRef.current = true
+    setDeletingId(id)
+    setDeleteNotice('')
+    setDeleteError('')
+
+    try {
+      await deleteConversation(id)
+
+      if (aliveRef.current) {
+        setDeleteNotice(`Conversation #${id} was deleted.`)
+        startReload()
+      }
+    } catch (err) {
+      // Cancelled on purpose (the session ended): not a failure to show.
+      if (isAbortError(err) || !aliveRef.current) {
+        return
+      }
+
+      if (err.kind === 'not_found') {
+        setDeleteNotice(MISSING_MESSAGE)
+        startReload()
+        return
+      }
+
+      setDeleteError(err.message)
+    } finally {
+      deleteInFlightRef.current = false
+      setDeletingId(null)
+    }
   }
 
   const handleLoadMore = () => {
@@ -121,6 +210,10 @@ function Conversations() {
         <Link to="/conversations/new">New conversation</Link>
       </p>
 
+      {/* Outside the blocks below, so that they stay while the list is read again. */}
+      {deleteNotice && <p role="status">{deleteNotice}</p>}
+      {deleteError && <p role="alert">{deleteError}</p>}
+
       {state.status === 'loading' && <p>Loading conversations...</p>}
 
       {state.status === 'error' && (
@@ -145,7 +238,17 @@ function Conversations() {
                   <Link to={`/conversations/${conversation.id}`}>
                     Conversation #{conversation.id}
                   </Link>{' '}
-                  <small>Updated {formatTimestamp(conversation.updated_at)}</small>
+                  <small>Updated {formatTimestamp(conversation.updated_at)}</small>{' '}
+                  <button
+                    type="button"
+                    aria-label={`${
+                      deletingId === conversation.id ? 'Deleting' : 'Delete'
+                    } conversation #${conversation.id}`}
+                    onClick={() => handleDelete(conversation.id)}
+                    disabled={deletingId !== null}
+                  >
+                    {deletingId === conversation.id ? 'Deleting...' : 'Delete'}
+                  </button>
                 </li>
               ))}
             </ul>

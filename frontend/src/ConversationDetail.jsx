@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 
-import { getConversation, listMessages } from './api'
+import { deleteConversation, getConversation, listMessages } from './api'
 import { isAbortError } from './apiErrors'
 import AnswerText from './AnswerText'
 import AskForm from './AskForm'
-import { ownerOf } from './askDraft'
+import { clearDraft, ownerOf } from './askDraft'
 import CitationSource from './CitationSource'
 import {
   MESSAGE_PAGE_SIZE,
@@ -16,7 +24,7 @@ import {
   parseConversationId,
   reconcileAnswered,
 } from './conversationData'
-import { usePendingAsk } from './pendingAsks'
+import { readPendingAsk, usePendingAsk } from './pendingAsks'
 import { getToken } from './session'
 import { useCitationSource } from './useCitationSource'
 
@@ -37,6 +45,54 @@ function ConversationNotFound() {
 function isNotFound(error) {
   return error?.kind === 'not_found'
 }
+
+// The deletions that are on their way, by conversation id. Kept outside the view: leaving a
+// conversation and coming back makes a new view, which has to know about a deletion still running.
+const pendingDeletions = new Map()
+const deletionSubscribers = new Set()
+
+function subscribeDeletions(subscriber) {
+  deletionSubscribers.add(subscriber)
+
+  return () => {
+    deletionSubscribers.delete(subscriber)
+  }
+}
+
+function notifyDeletions() {
+  for (const subscriber of [...deletionSubscribers]) {
+    subscriber()
+  }
+}
+
+// Sends the deletion and tracks it until it is over. Resolves with false when the conversation was
+// deleted now and with true when it was already gone (404); any other failure rejects.
+function startDeletion(conversationId) {
+  const deletion = deleteConversation(conversationId)
+    .then(
+      () => false,
+      (err) => {
+        if (isNotFound(err)) {
+          return true
+        }
+
+        throw err
+      },
+    )
+    .finally(() => {
+      pendingDeletions.delete(conversationId)
+      notifyDeletions()
+    })
+
+  pendingDeletions.set(conversationId, deletion)
+  notifyDeletions()
+
+  return deletion
+}
+
+// The fieldset around the question box is there only to disable it: it must not change how the
+// box looks or how wide it can be.
+const PLAIN_FIELDSET = { border: 0, margin: 0, padding: 0, minInlineSize: 0 }
 
 // How far (in pixels) below the window the end of the messages may be for the reader to still
 // count as following the newest ones.
@@ -251,6 +307,84 @@ function ConversationView({ conversationId }) {
     )
   }
 
+  // Deleting this conversation. It is not offered while a question is waiting for its answer. (A
+  // finished result that the page has not taken yet does not count.)
+  const navigate = useNavigate()
+  const deleting = useSyncExternalStore(subscribeDeletions, () =>
+    pendingDeletions.has(conversationId),
+  )
+  const [deleteError, setDeleteError] = useState('')
+  const awaitingAnswer = pending !== null && pending.outcome === null
+
+  const handleDelete = async () => {
+    // Both registries are asked, not the rendered state: a deletion started, or a question sent, a
+    // moment ago (before the page has rendered again) still blocks this one.
+    if (
+      pendingDeletions.has(conversationId) ||
+      readPendingAsk(conversationId, owner)?.outcome === null
+    ) {
+      return
+    }
+
+    if (
+      !window.confirm(
+        `Delete conversation #${conversationId}? Its messages will be permanently deleted.`,
+      )
+    ) {
+      return
+    }
+
+    setDeleteError('')
+
+    let alreadyGone
+
+    try {
+      alreadyGone = await startDeletion(conversationId)
+    } catch (err) {
+      // An abort is deliberate (the session ended): not a failure to show.
+      if (aliveRef.current && !isAbortError(err)) {
+        setDeleteError(err.message)
+      }
+      return
+    }
+
+    // The conversation is gone, so its unsent question goes too, even if the reader has left. Only
+    // this conversation's draft is removed.
+    clearDraft(conversationId)
+
+    // A reader who has already moved on is not moved again.
+    if (aliveRef.current) {
+      // "replace": Back must not return to the entry of a conversation that no longer exists.
+      // After a 404 the list is told, so that it can say why the reader is there. (A deletion that
+      // succeeded needs no explanation.)
+      navigate('/conversations', {
+        replace: true,
+        state: alreadyGone ? { conversationMissing: true } : null,
+      })
+    }
+  }
+
+  // No question is sent while this conversation is being deleted. The question box asks this in
+  // its submit handler.
+  const canAsk = () => !pendingDeletions.has(conversationId)
+
+  // The same rule, applied before the box is reached: the disabled fieldset below covers the
+  // controls once the page has rendered again, and these handlers run before the box's own
+  // handlers, which also covers the moment before that.
+  const blockWhileDeleting = (event) => {
+    if (pendingDeletions.has(conversationId)) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+  }
+
+  // Of the keys only the one that sends (Ctrl or Cmd with Enter) matters.
+  const blockSendKeyWhileDeleting = (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      blockWhileDeleting(event)
+    }
+  }
+
   // The Reload button.
   const handleReload = () => {
     // The messages are about to be replaced: whatever source is open (and its request) goes first.
@@ -323,12 +457,38 @@ function ConversationView({ conversationId }) {
 
   // The server says the conversation is gone: same neutral page as for a conversation never there.
   // The page stays mounted (so does the citation hook): its open source and request end here.
-  const handleAskNotFound = () => {
+  const handleAskNotFound = useCallback(() => {
     resetCitation()
     dispatch({ type: 'not_found', generation: generationRef.current })
     // A reload may still be reading pages: it is now obsolete, and must not bring the page back.
     generationRef.current += 1
-  }
+  }, [resetCitation])
+
+  // A view opened while this conversation was already being deleted (the reader left and came
+  // back). If the deletion succeeds, what it shows is gone: it says so, and moves nobody. If it
+  // fails there is nothing to do; the controls are enabled again by themselves.
+  const [deletionAtOpen] = useState(() => pendingDeletions.get(conversationId) ?? null)
+
+  useEffect(() => {
+    if (deletionAtOpen === null) {
+      return undefined
+    }
+
+    let current = true
+
+    deletionAtOpen.then(
+      () => {
+        if (current) {
+          handleAskNotFound()
+        }
+      },
+      () => {},
+    )
+
+    return () => {
+      current = false
+    }
+  }, [deletionAtOpen, handleAskNotFound])
 
   if (state.status === 'not_found') {
     return <ConversationNotFound />
@@ -375,6 +535,16 @@ function ConversationView({ conversationId }) {
             Started {formatTimestamp(state.meta?.created_at)}, updated{' '}
             {formatTimestamp(state.meta?.updated_at)}
           </p>
+
+          <button
+            type="button"
+            aria-label={`${deleting ? 'Deleting' : 'Delete'} conversation #${conversationId}`}
+            onClick={handleDelete}
+            disabled={deleting || awaitingAnswer}
+          >
+            {deleting ? 'Deleting...' : 'Delete conversation'}
+          </button>
+          {deleteError && <p role="alert">{deleteError}</p>}
 
           {state.items.length === 0 && !showPending && <p>No messages yet.</p>}
 
@@ -447,15 +617,23 @@ function ConversationView({ conversationId }) {
       {/* Always mounted (only hidden while there is nothing to ask into), so that a reload or a
           failed load does not throw away what the user has typed or the key of a request that is
           still unresolved. */}
-      <div hidden={state.status !== 'ready'}>
-        <AskForm
-          conversationId={conversationId}
-          onAnswered={handleAnswered}
-          onNotFound={handleAskNotFound}
-          onPendingChange={handlePendingChange}
-          getAfterSeq={lastShownSeq}
-          ready={state.status === 'ready'}
-        />
+      <div
+        hidden={state.status !== 'ready'}
+        onSubmitCapture={blockWhileDeleting}
+        onClickCapture={blockWhileDeleting}
+        onKeyDownCapture={blockSendKeyWhileDeleting}
+      >
+        <fieldset disabled={deleting} style={PLAIN_FIELDSET}>
+          <AskForm
+            conversationId={conversationId}
+            onAnswered={handleAnswered}
+            onNotFound={handleAskNotFound}
+            onPendingChange={handlePendingChange}
+            getAfterSeq={lastShownSeq}
+            canSubmit={canAsk}
+            ready={state.status === 'ready'}
+          />
+        </fieldset>
       </div>
 
       <div ref={bottomRef} />

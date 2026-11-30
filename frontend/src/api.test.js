@@ -208,6 +208,8 @@ describe('public and protected requests', () => {
     ['getDocument', (api) => api.getDocument(1), true],
     ['updateDocument', (api) => api.updateDocument(1, 'a.txt', 'd'), true],
     ['deleteDocument', (api) => api.deleteDocument(1), true],
+    ['downloadDocument', (api) => api.downloadDocument(1), true],
+    ['deleteConversation', (api) => api.deleteConversation(1), true],
     ['uploadDocument', (api) => api.uploadDocument(new File(['x'], 'x.txt'), 'd'), true],
   ]
 
@@ -618,5 +620,125 @@ describe('listDocuments paging', () => {
     ['an empty object', {}, '/documents'],
   ])('sends %s as the query string', async (_name, page, expected) => {
     expect(await requestedUrl(page)).toBe(expected)
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// FI-3.3: downloading a document. A successful body is a Blob; everything else is as before.
+// ---------------------------------------------------------------------------------------------
+
+describe('downloadDocument', () => {
+  // Bytes that are not valid UTF-8: reading them as text would damage them.
+  const BYTES = [0, 255, 128, 10, 13, 65]
+
+  async function signedIn() {
+    const modules = await loadApiAndSession()
+    const watch = watchSession(modules.session)
+    localStorage.setItem('access_token', 'tok-dl')
+    return { ...modules, ...watch }
+  }
+
+  // A response that records which way its body was read.
+  const recorded = ({ ok, status, text = '' }) => ({
+    ok,
+    status,
+    text: vi.fn(() => Promise.resolve(text)),
+    blob: vi.fn(() => Promise.resolve(new Blob([text]))),
+  })
+
+  it('asks for the file with the bearer token and returns its exact bytes as a Blob', async () => {
+    const { api, session } = await signedIn()
+    const fetchStub = stubFetch(new Response(new Uint8Array(BYTES), { status: 200 }))
+
+    const blob = await api.downloadDocument(5)
+
+    const [url, init] = fetchStub.mock.calls[0]
+    expect(url).toBe(`${api.API_BASE_URL}/documents/5/download`)
+    expect(init.method).toBe('GET')
+    expect(init.headers).toEqual({ Authorization: 'Bearer tok-dl' })
+    expect(init.body).toBeUndefined()
+    expect([...new Uint8Array(await blob.arrayBuffer())]).toEqual(BYTES)
+    expect(session.inFlightCountForTesting()).toBe(0)
+  })
+
+  it('encodes the id, so it cannot change the path', async () => {
+    const { api } = await signedIn()
+    const fetchStub = stubFetch(new Response('x'))
+
+    await api.downloadDocument('1/2?x=3')
+
+    expect(fetchStub.mock.calls[0][0]).toBe(`${api.API_BASE_URL}/documents/1%2F2%3Fx%3D3/download`)
+  })
+
+  it.each([
+    ['a JSON file', '{"detail":"this is the file"}'],
+    ['an empty file', ''],
+    ['text that is not JSON', 'plain words'],
+  ])('returns %s as it is, never parsed', async (_name, content) => {
+    const { api } = await signedIn()
+    const response = recorded({ ok: true, status: 200, text: content })
+    stubFetch(response)
+
+    const blob = await api.downloadDocument(1)
+
+    expect(blob).toBeInstanceOf(Blob)
+    expect(await blob.text()).toBe(content)
+    expect(response.text).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [404, '{"detail":"File not found"}', 'not_found', 'File not found'],
+    [500, '{"detail":"Internal server error"}', 'server_error', 'Internal server error'],
+    [502, '<html>bad gateway</html>', 'server_error', 'Something went wrong.'],
+    [404, '', 'not_found', 'Something went wrong.'],
+  ])('a %i with body %j is an ApiError, never a file', async (status, text, kind, message) => {
+    const { api, session, handler } = await signedIn()
+    const response = recorded({ ok: false, status, text })
+    stubFetch(response)
+
+    const error = await rejection(api.downloadDocument(1))
+
+    expect(error).toBeInstanceOf(api.ApiError)
+    expect([error.status, error.kind, error.message]).toEqual([status, kind, message])
+    expect(response.blob).not.toHaveBeenCalled()
+    expect(handler).not.toHaveBeenCalled()
+    expect(session.inFlightCountForTesting()).toBe(0)
+  })
+
+  it.each([
+    ['the connection fails', () => vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('x')))],
+    [
+      'the body cannot be read',
+      () => stubFetch({ ok: true, status: 200, blob: () => Promise.reject(new Error('broke')) }),
+    ],
+  ])('is a "network" error when %s', async (_name, arrange) => {
+    const { api, session } = await signedIn()
+    arrange()
+
+    const error = await rejection(api.downloadDocument(1))
+
+    expect([error.kind, error.status]).toEqual(['network', 0])
+    expect(session.inFlightCountForTesting()).toBe(0)
+  })
+
+  it('is "aborted" when the session ends while the file is on its way', async () => {
+    const { api, session } = await signedIn()
+    deferredFetch({ honourAbort: true })
+
+    const pending = rejection(api.downloadDocument(1))
+    session.logout()
+
+    expect((await pending).kind).toBe('aborted')
+    expect(session.inFlightCountForTesting()).toBe(0)
+  })
+
+  it('other requests still read their body as text, never as a Blob', async () => {
+    const { api } = await signedIn()
+    const response = recorded({ ok: true, status: 200, text: '[{"id":1}]' })
+    stubFetch(response)
+
+    await expect(api.listDocuments()).resolves.toEqual([{ id: 1 }])
+
+    expect(response.blob).not.toHaveBeenCalled()
   })
 })

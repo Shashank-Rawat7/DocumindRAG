@@ -1,4 +1,5 @@
-// The three read-only conversation calls of api.js: what they send, and how failures come back.
+// The conversation calls of api.js (three reads and the deletion): what they send, and how failures
+// come back.
 import { describe, expect, it, vi } from 'vitest'
 
 // Every test gets its own copy of both modules (api.js first, so they share one registry).
@@ -163,5 +164,43 @@ describe('conversation requests', () => {
 
     expect(error.kind).toBe('aborted')
     expect(session.inFlightCountForTesting()).toBe(0)
+  })
+})
+
+describe('deleteConversation', () => {
+  it('sends an authenticated DELETE with no body, and an empty 204 is null', async () => {
+    const { api, session } = await loadApiAndSession()
+    session.setToken('tok-A')
+    const fetchStub = stubFetch(new Response(null, { status: 204 }))
+
+    await expect(api.deleteConversation(12)).resolves.toBeNull()
+
+    expect(fetchStub).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchStub.mock.calls[0]
+    expect(url).toBe(`${api.API_BASE_URL}/conversations/12`)
+    expect(init.method).toBe('DELETE')
+    expect(init.headers).toEqual({ Authorization: 'Bearer tok-A' })
+    expect(init.body).toBeUndefined()
+  })
+
+  it('encodes the id, so it cannot change the path', async () => {
+    const { api, session } = await loadApiAndSession()
+    session.setToken('tok-A')
+    const fetchStub = stubFetch(new Response(null, { status: 204 }))
+
+    await api.deleteConversation('1/2')
+
+    expect(fetchStub.mock.calls[0][0]).toBe(`${api.API_BASE_URL}/conversations/1%2F2`)
+  })
+
+  it('a 404 is "not_found" and keeps the session', async () => {
+    const { api, session } = await loadApiAndSession()
+    session.setToken('tok-A')
+    stubFetch(jsonResponse({ detail: 'Conversation not found' }, 404))
+
+    const error = await rejection(api.deleteConversation(99))
+
+    expect([error.kind, error.status]).toEqual(['not_found', 404])
+    expect(localStorage.getItem('access_token')).toBe('tok-A')
   })
 })
