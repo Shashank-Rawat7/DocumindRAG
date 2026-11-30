@@ -17,6 +17,10 @@ import { useSearchableRefresh } from './useSearchableRefresh'
 const ALLOWED_UPLOAD_EXTENSIONS = ['.pdf', '.txt', '.md', '.docx']
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
+const BLANK_FILENAME_MESSAGE = 'Filename cannot be empty.'
+const MISSING_DOCUMENT_NOTE = 'This document no longer exists and was removed from the list.'
+const EMPTY_LIST_MESSAGE = 'You have no documents yet.'
+
 function validateUploadFile(file) {
   if (!file) {
     return 'Please choose a file.'
@@ -228,15 +232,20 @@ function Documents() {
 
   const [loading, setLoading] = useState(true)
   const [updating, setUpdating] = useState(false)
-  const [deleting, setDeleting] = useState(false)
+  // The id of the document being deleted, or null. Only one deletion runs at a time.
+  const [deletingId, setDeletingId] = useState(null)
 
   // Two separate failures. listError means there is no list to show (the page offers Reload);
   // actionError is a failed edit or delete, shown while the list stays where it is.
   const [listError, setListError] = useState('')
   const [actionError, setActionError] = useState('')
   const [success, setSuccess] = useState('')
+  // Says that an action found its document already gone from the server.
+  const [notice, setNotice] = useState('')
 
-  // listCapped: the page cap was reached. loadAttempt: raised by Reload to run the load again.
+  // listLoaded: a load has succeeded (not merely stopped loading). listCapped: the page cap was
+  // reached. loadAttempt: raised by Reload to run the load again.
+  const [listLoaded, setListLoaded] = useState(false)
   const [listCapped, setListCapped] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
 
@@ -262,6 +271,8 @@ function Documents() {
   const pollStartRef = useRef(null)
   const failureCountsRef = useRef(new Map())
   const inFlightRef = useRef(new Set())
+  // The number of the newest action (upload, save or delete). Only that action may write a message.
+  const latestActionRef = useRef(0)
 
   // Documents that still need polling: extraction not finished and not given up on. The key is a
   // string so the effect below restarts only when this set changes, not on every render.
@@ -289,6 +300,7 @@ function Documents() {
 
         setDocuments((previousDocuments) => mergeLoaded(result.documents, previousDocuments))
         setListCapped(result.capped)
+        setListLoaded(true)
       } catch (err) {
         // Cancelled on purpose or refused with a 401 (the session has ended and the app is moving
         // to the login page): not a failure to show.
@@ -433,17 +445,45 @@ function Documents() {
     setStoppedPollingIds([])
     setStatusNote('')
     setDocuments([])
+    setListLoaded(false)
     setListCapped(false)
     setListError('')
     setLoading(true)
     setLoadAttempt((previousAttempt) => previousAttempt + 1)
   }
 
+  // Called when a new upload, save or delete starts, so that no message of an earlier action is
+  // read as the answer to this one. listError and statusNote describe the list, not an action.
+  // Returns isLatest(), which turns false when a newer action starts: an older answer may still
+  // change rows, its editor and the form, but must not write a message.
+  const startAction = () => {
+    latestActionRef.current += 1
+    const action = latestActionRef.current
+
+    setSuccess('')
+    setNotice('')
+    setActionError('')
+    setUploadError('')
+
+    return () => latestActionRef.current === action
+  }
+
+  // An edit or delete answered 404: the row is stale, so it goes, with any editor open on it.
+  const removeMissingDocument = (documentId, isLatest) => {
+    setDocuments((previousDocuments) =>
+      previousDocuments.filter((document) => document.id !== documentId)
+    )
+    setEditingDocument((current) => (current?.id === documentId ? null : current))
+
+    if (isLatest()) {
+      setNotice(MISSING_DOCUMENT_NOTE)
+    }
+  }
+
   const handleUploadDocument = async (event) => {
     event.preventDefault()
 
-    setSuccess('')
-    setUploadError('')
+    const isLatest = startAction()
 
     const validationError = validateUploadFile(file)
 
@@ -464,21 +504,28 @@ function Documents() {
       setFile(null)
       setUploadDescription('')
       setFileInputKey((previousKey) => previousKey + 1)
-      setSuccess('Document uploaded successfully!')
+
+      if (isLatest()) {
+        setSuccess('Document uploaded successfully!')
+      }
     } catch (err) {
       // Cancelled on purpose (the session ended): not a failure to show.
       if (isAbortError(err)) {
         return
       }
 
-      setUploadError(err.message)
+      if (isLatest()) {
+        setUploadError(err.message)
+      }
     } finally {
       setUploading(false)
     }
   }
 
   const handleEdit = (document) => {
-    setEditingDocument(document)
+    // A new object for every opening: a save closes only the editor it was sent from, even when
+    // the same document has been opened again since.
+    setEditingDocument({ id: document.id })
     setEditFilename(document.filename)
     setEditDescription(document.description || '')
    }
@@ -486,10 +533,21 @@ function Documents() {
   const handleUpdateDocument = async (event) => {
         event.preventDefault()
 
+        const isLatest = startAction()
+
+        // The backend strips spaces and refuses an empty name, so it is refused here first.
+        if (editFilename.trim() === '') {
+            setActionError(BLANK_FILENAME_MESSAGE)
+            return
+        }
+
+        // The editor this save belongs to; another one may be open by the time it is answered.
+        const editor = editingDocument
+
         setUpdating(true)
         try {
             const data = await updateDocument(
-                editingDocument.id,
+                editor.id,
                 editFilename,
                 editDescription
             )
@@ -500,31 +558,45 @@ function Documents() {
                 )
             )
 
-            setEditingDocument(null)
-            setSuccess('Document updated successfully!')
-            setActionError('')
+            setEditingDocument((current) => (current === editor ? null : current))
+
+            if (isLatest()) {
+                setSuccess('Document updated successfully!')
+            }
         } catch (err) {
             // Cancelled on purpose (the session ended): not a failure to show.
             if (isAbortError(err)) {
                 return
             }
 
-            setActionError(err.message)
+            if (err.status === 404) {
+                removeMissingDocument(editor.id, isLatest)
+                return
+            }
+
+            if (isLatest()) {
+                setActionError(err.message)
+            }
         } finally {
             setUpdating(false)
         }
   }
 
-  const handleDeleteDocument = async (documentId) => {
+  const handleDeleteDocument = async ({ id: documentId, filename }) => {
+  if (deletingId !== null) {
+    return
+  }
+
   const confirmed = window.confirm(
-    'Are you sure you want to delete this document?'
+    `Are you sure you want to delete "${filename}"?`
   )
 
   if (!confirmed) {
     return
   }
 
-  setDeleting(true)
+  const isLatest = startAction()
+  setDeletingId(documentId)
 
   try {
     await deleteDocument(documentId)
@@ -534,17 +606,22 @@ function Documents() {
         (document) => document.id !== documentId
       )
     )
-
-    setActionError('')
   } catch (err) {
     // Cancelled on purpose (the session ended): not a failure to show.
     if (isAbortError(err)) {
       return
     }
 
-    setActionError(err.message)
+    if (err.status === 404) {
+      removeMissingDocument(documentId, isLatest)
+      return
+    }
+
+    if (isLatest()) {
+      setActionError(err.message)
+    }
   } finally {
-    setDeleting(false)
+    setDeletingId(null)
   }
 }
 
@@ -552,7 +629,7 @@ function Documents() {
   <div>
     <h1>My Documents</h1>
 
-    {statusNote && <p>{statusNote}</p>}
+    {statusNote && <p role="status">{statusNote}</p>}
 
     <h2>Upload Document</h2>
 
@@ -591,23 +668,27 @@ function Documents() {
         </button>
     </form>
 
-    {uploadError && <p>{uploadError}</p>}
+    {uploadError && <p role="alert">{uploadError}</p>}
 
     {loading && <p>Loading documents...</p>}
-    {success && <p>{success}</p>}
+    {success && <p role="status">{success}</p>}
+    {notice && <p role="status">{notice}</p>}
     {listError && (
       <div>
-        <p>{listError}</p>
+        <p role="alert">{listError}</p>
         <button type="button" onClick={handleReload}>
           Reload
         </button>
       </div>
     )}
-    {actionError && <p>{actionError}</p>}
+    {actionError && <p role="alert">{actionError}</p>}
 
     {!loading && !listError && (
       <div>
         {listCapped && <p>{LIST_CAP_NOTE}</p>}
+        {listLoaded && !listCapped && documents.length === 0 && (
+          <p role="status">{EMPTY_LIST_MESSAGE}</p>
+        )}
 
         {documents.map((document) => (
           <div key={document.id}>
@@ -654,10 +735,10 @@ function Documents() {
             </button>
 
             <button
-                onClick={() => handleDeleteDocument(document.id)}
-                disabled={deleting}
+                onClick={() => handleDeleteDocument(document)}
+                disabled={deletingId !== null}
                 >
-                {deleting ? 'Deleting...' : 'Delete'}
+                {deletingId === document.id ? 'Deleting...' : 'Delete'}
             </button>
 
             {editingDocument?.id === document.id && (
@@ -687,7 +768,9 @@ function Documents() {
                         />
                     </div>
 
-                    <button type="submit" disabled={updating}>
+                    {/* No save of a document being deleted: it would be the newest action and
+                        could report success for a document that is going away. */}
+                    <button type="submit" disabled={updating || deletingId === document.id}>
                         {updating ? 'Saving...' : 'Save'}
                     </button>
 

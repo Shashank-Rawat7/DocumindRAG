@@ -153,3 +153,97 @@ describe('Login page', () => {
     expect(screen.getByRole('button', { name: 'Logging in...' })).toBeDisabled()
   })
 })
+
+// FI-3.2: required fields, clearing the old error, autocomplete and the error's role. Tests marked
+// "guard" describe behaviour that already holds and must keep holding.
+describe('Login page: form behaviour', () => {
+  beforeEach(() => {
+    vi.mocked(login).mockReset()
+  })
+
+  const email = () => screen.getByLabelText('Email')
+  const password = () => screen.getByLabelText('Password')
+  const submitButton = () => screen.getByRole('button', { name: 'Login' })
+
+  it.each([
+    ['both fields are empty', '', ''],
+    ['the email is empty', '', 'pw-12345'],
+    ['the password is empty', 'user@example.com', ''],
+  ])('L1: sends no request when %s', async (_, emailText, passwordText) => {
+    login.mockReturnValue(new Promise(() => {}))
+    const user = userEvent.setup()
+    renderLogin()
+    if (emailText) await user.type(email(), emailText)
+    if (passwordText) await user.type(password(), passwordText)
+
+    await user.click(submitButton())
+
+    expect(login).not.toHaveBeenCalled()
+    expect(submitButton()).toBeEnabled()
+  })
+
+  it('L1: pressing Enter with an empty password sends no request', async () => {
+    login.mockReturnValue(new Promise(() => {}))
+    const user = userEvent.setup()
+    renderLogin()
+
+    await user.type(email(), 'user@example.com{Enter}')
+
+    expect(login).not.toHaveBeenCalled()
+  })
+
+  it('guard: pressing Enter with both fields filled sends one request', async () => {
+    login.mockReturnValue(new Promise(() => {}))
+    const user = userEvent.setup()
+    renderLogin()
+
+    await user.type(email(), 'user@example.com')
+    await user.type(password(), 'pw-12345{Enter}')
+
+    expect(login).toHaveBeenCalledTimes(1)
+  })
+
+  it('L2: submitting again removes the old error before the answer arrives', async () => {
+    login
+      .mockRejectedValueOnce(new Error('Incorrect email or password'))
+      .mockReturnValue(new Promise(() => {}))
+    const user = userEvent.setup()
+    renderLogin()
+    await fillAndSubmit(user)
+    expect(await screen.findByText('Incorrect email or password')).toBeInTheDocument()
+
+    await user.click(submitButton())
+
+    expect(login).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('button', { name: 'Logging in...' })).toBeDisabled()
+    expect(screen.queryByText('Incorrect email or password')).not.toBeInTheDocument()
+  })
+
+  it('L2: a failed login is announced as an alert', async () => {
+    login.mockRejectedValue(new Error('Incorrect email or password'))
+    const user = userEvent.setup()
+    renderLogin()
+
+    await fillAndSubmit(user)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Incorrect email or password')
+  })
+
+  it('guard: there is no alert before anything has failed', () => {
+    renderLogin()
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('autocomplete: the email field is marked as the email address', () => {
+    renderLogin()
+
+    expect(email()).toHaveAttribute('autocomplete', 'email')
+  })
+
+  it('autocomplete: the password field asks for the current password', () => {
+    renderLogin()
+
+    expect(password()).toHaveAttribute('autocomplete', 'current-password')
+  })
+})

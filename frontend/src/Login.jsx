@@ -18,6 +18,8 @@ function Login() {
   const handleSubmit = async (event) => {
         event.preventDefault()
 
+        // The last attempt's error must not be read as the answer to this one.
+        setError('')
         setLoading(true)
 
         // True when a newer login attempt replaced this one (see login() in api.js).
@@ -54,9 +56,9 @@ function Login() {
     <div>
       <h1>Login to DocuMind</h1>
 
-      {error && <p>{error}</p>}
+      {error && <p role="alert">{error}</p>}
 
-      {success && <p>{success}</p>}
+      {success && <p role="status">{success}</p>}
 
       <form onSubmit={handleSubmit}>
         <div>
@@ -65,6 +67,8 @@ function Login() {
           <input
             id="email"
             type="email"
+            autoComplete="email"
+            required
             value={email}
             onChange={(event) => setEmail(event.target.value)}
           />
@@ -76,6 +80,8 @@ function Login() {
           <input
             id="password"
             type="password"
+            autoComplete="current-password"
+            required
             value={password}
             onChange={(event) => setPassword(event.target.value)}
           />

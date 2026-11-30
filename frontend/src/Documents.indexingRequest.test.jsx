@@ -562,7 +562,7 @@ describe('the document changes while a POST is in flight', () => {
     expect(await screen.findByText('renamed.txt')).toBeInTheDocument()
     expect(button('Requesting... (renamed.txt)')).toBeDisabled()
     await act(async () => pending.resolve(reply(1, 'queued', PENDING)))
-    expect(screen.getByRole('status')).toHaveTextContent(QUEUED_NOTE)
+    expect(screen.getByText(QUEUED_NOTE).closest('[role="status"]')).not.toBeNull()
   })
 })
 
@@ -575,7 +575,7 @@ describe('accessibility and StrictMode', () => {
     render(<Documents />)
     expect(await screen.findByRole('status')).toBeEmptyDOMElement()
 
-    await user.click(button('Index now (file1.txt)'))
+    await user.click(await screen.findByRole('button', { name: 'Index now (file1.txt)' }))
 
     expect(await screen.findByText(QUEUED_NOTE)).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent(QUEUED_NOTE)

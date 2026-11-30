@@ -493,7 +493,6 @@ describe('a failed edit or delete keeps the list', () => {
     await loaded()
 
     await user.click(rowOf('file1.txt').getByRole('button', { name: 'Edit' }))
-    await user.clear(screen.getByLabelText('Filename'))
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(await screen.findByText(INVALID)).toBeInTheDocument()
@@ -502,7 +501,8 @@ describe('a failed edit or delete keeps the list', () => {
     expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'Reload' })).not.toBeInTheDocument()
 
-    await user.type(screen.getByLabelText('Filename'), 'file1.txt')
+    await user.clear(screen.getByLabelText('Filename'))
+    await user.type(screen.getByLabelText('Filename'), 'corrected.txt')
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(await screen.findByText('Document updated successfully!')).toBeInTheDocument()
