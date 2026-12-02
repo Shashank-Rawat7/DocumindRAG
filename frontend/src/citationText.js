@@ -1,16 +1,15 @@
 // How an assistant answer and its citations become displayable pieces. Everything here is pure: no
 // React, no fetch, no storage, and it never throws.
 //
-// The rules are the backend's own (app/rag/chat_citations.py), copied exactly, because the stored
-// answer was written under them:
+// The rules are the backend's own (app/rag/chat_citations.py), implemented the same way here,
+// because the stored citations were extracted under them:
 //  - a marker is exactly "[n]": one to three ASCII digits, no leading zero ("[007]" is not one),
 //    and "[2020]", "[1, 2]", "[1-3]" and "[a]" are ordinary text;
-//  - text inside Markdown code is literal: inline code and fenced blocks, found CommonMark-style
-//    (a run of backticks closes at the next run of the SAME length; a run that never closes is
-//    plain text and protects nothing);
-//  - the backend keeps a marker in the stored text only if a citation with that marker exists, and
-//    removes the others. So here a "[n]" outside code becomes a citation marker only when this
-//    message has a citation with marker n; any other "[n]" stays plain text.
+//  - text inside Markdown code is literal: inline code, fenced blocks (backticks or tildes) and
+//    indented code (see codeRegions);
+//  - the backend stores the answer exactly as generated, including markers that match no source.
+//    So here a "[n]" outside code becomes a citation marker only when this message has a citation
+//    with marker n; any other "[n]" stays plain text.
 //
 // `marker` and `ordinal` are different numbers and are never mixed up. The marker is the n of "[n]"
 // in the text. The ordinal is the citation's place in the message's citation list (the order of
@@ -26,18 +25,50 @@ const markerPattern = () => /\[([0-9]{1,3})\]/g
 
 const isPositiveInteger = (value) => Number.isInteger(value) && value > 0
 
-/**
- * The half-open [start, end) spans of inline code and fenced code in `text`, found the way the
- * backend finds them (CommonMark-style backtick runs).
- * @param {string} text
- * @returns {Array<[number, number]>}
- */
-export function codeRegions(text) {
-  const regions = []
-  const length = text.length
-  let index = 0
+// One line with its line break (CRLF, CR or LF), or the unterminated last line. Used only with
+// matchAll, which works on a copy, so no position is carried from one call to the next.
+const LINES = /[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g
+// The sticky patterns below are only used through matchAt, which sets their position every time.
+const QUOTE = /[ \t]*(?:>[ \t]*)+/y
+const LIST_ITEM = /[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$)/y
+const HEADING = / {0,3}#{1,6}(?:[ \t]|$)/y
+const FENCE = /(`{3,}|~{3,})([\s\S]*)/y
 
-  while (index < length) {
+/** The match of a sticky `pattern` starting exactly at `at`, or null. */
+const matchAt = (pattern, text, at = 0) => {
+  pattern.lastIndex = at
+  return pattern.exec(text)
+}
+
+const isSpace = (char) => char === ' ' || char === '\t'
+
+const skipSpaces = (text, at) => {
+  let index = at
+
+  while (index < text.length && isSpace(text[index])) {
+    index += 1
+  }
+
+  return index
+}
+
+/** The line without trailing spaces and tabs (a loop: no backtracking on long runs of spaces). */
+const trimTrailingSpaces = (text) => {
+  let end = text.length
+
+  while (end > 0 && isSpace(text[end - 1])) {
+    end -= 1
+  }
+
+  return text.slice(0, end)
+}
+
+/** Half-open spans of inline code within the block text[start, end). */
+function backtickSpans(text, start, end) {
+  const regions = []
+  let index = start
+
+  while (index < end) {
     if (text[index] !== '`') {
       index += 1
       continue
@@ -45,7 +76,7 @@ export function codeRegions(text) {
 
     let runEnd = index
 
-    while (runEnd < length && text[runEnd] === '`') {
+    while (runEnd < end && text[runEnd] === '`') {
       runEnd += 1
     }
 
@@ -53,7 +84,7 @@ export function codeRegions(text) {
     let closingEnd = -1
     let cursor = runEnd
 
-    while (cursor < length) {
+    while (cursor < end) {
       if (text[cursor] !== '`') {
         cursor += 1
         continue
@@ -61,7 +92,7 @@ export function codeRegions(text) {
 
       let candidateEnd = cursor
 
-      while (candidateEnd < length && text[candidateEnd] === '`') {
+      while (candidateEnd < end && text[candidateEnd] === '`') {
         candidateEnd += 1
       }
 
@@ -81,6 +112,179 @@ export function codeRegions(text) {
 
     regions.push([index, closingEnd])
     index = closingEnd
+  }
+
+  return regions
+}
+
+/** The width of the leading whitespace, with tab stops every four columns. */
+function indentWidth(line) {
+  let width = 0
+
+  for (const char of line) {
+    if (char === ' ') {
+      width += 1
+    } else if (char === '\t') {
+      width += 4 - (width % 4)
+    } else {
+      break
+    }
+  }
+
+  return width
+}
+
+/** { marks, column, quoted } if the line opens a fenced block, otherwise null. */
+function openingFence(body) {
+  const quote = matchAt(QUOTE, body)
+  let at = quote ? quote[0].length : 0
+  const item = matchAt(LIST_ITEM, body, at)
+
+  at = skipSpaces(body, item ? at + item[0].length : at)
+
+  const found = matchAt(FENCE, body, at)
+
+  // A backtick fence may not have a backtick after it: that line is inline code.
+  if (!found || (found[1][0] === '`' && found[2].includes('`'))) {
+    return null
+  }
+
+  return { marks: found[1], column: at, quoted: quote !== null }
+}
+
+function closesFence(body, { marks, column, quoted }) {
+  const quote = quoted ? matchAt(QUOTE, body) : null
+  const at = skipSpaces(body, quote ? quote[0].length : 0)
+  const rest = trimTrailingSpaces(body.slice(at))
+
+  return at <= column + 3 && rest.length >= marks.length && [...rest].every((char) => char === marks[0])
+}
+
+/**
+ * The half-open [start, end) spans of inline, fenced and indented code in `text`, in order, found
+ * the way the backend finds them:
+ *  - inline code: a backtick run closes at the next run of the same length within the same block;
+ *    a run with no closing run is literal text;
+ *  - fenced blocks opened by three or more backticks or tildes, also directly after a list item
+ *    marker or inside a block quote; an unclosed fence protects the rest of the text, and a quoted
+ *    fence ends where the quote ends;
+ *  - indented code: four or more columns at the start, after a blank line, a heading or a closed
+ *    fence, or after another indented code line, when no list is open.
+ * This is not a CommonMark parser. Indented code inside lists and block quotes is read as prose;
+ * escaped backticks, HTML blocks and nested containers are not interpreted; a thematic break
+ * such as "- - -" is taken for a list item. A heading line is a block of its own.
+ * @param {string} text
+ * @returns {Array<[number, number]>}
+ */
+export function codeRegions(text) {
+  const regions = []
+  let fence = null
+  let fenceStart = 0
+  let fenceEnd = 0
+  let proseStart = null // start of the block being searched for inline code
+  let canIndent = true // an indented line here starts or continues indented code
+  let inList = false
+
+  const endProse = (end) => {
+    if (proseStart !== null) {
+      for (const span of backtickSpans(text, proseStart, end)) {
+        regions.push(span)
+      }
+
+      proseStart = null
+    }
+  }
+
+  for (const line of text.matchAll(LINES)) {
+    const body = line[0].replace(/[\r\n]+$/, '')
+    const start = line.index
+    const end = start + body.length // a region never includes the final line break
+
+    if (fence !== null) {
+      if (!fence.quoted || matchAt(QUOTE, body)) {
+        fenceEnd = end
+
+        if (closesFence(body, fence)) {
+          regions.push([fenceStart, fenceEnd])
+          fence = null
+          canIndent = true
+        }
+
+        continue
+      }
+
+      // The quote ended, and the fence with it: this line is read normally.
+      regions.push([fenceStart, fenceEnd])
+      fence = null
+      canIndent = false
+    }
+
+    if (skipSpaces(body, 0) === body.length) {
+      endProse(start)
+      canIndent = true
+      continue
+    }
+
+    const width = indentWidth(body)
+
+    if (width >= 4 && canIndent && !inList) {
+      endProse(start)
+      regions.push([start, end])
+      continue
+    }
+
+    const opened = openingFence(body)
+
+    if (opened) {
+      endProse(start)
+      fence = opened
+      fenceStart = start
+      fenceEnd = end
+
+      if (matchAt(LIST_ITEM, body)) {
+        inList = true
+      } else if (width === 0) {
+        inList = false
+      }
+
+      continue
+    }
+
+    const item = matchAt(LIST_ITEM, body) !== null
+
+    if (item) {
+      inList = true
+    } else if (width === 0 && canIndent) {
+      inList = false
+    }
+
+    if (matchAt(HEADING, body) !== null) {
+      // A heading is a block of its own: its backticks pair only with each other.
+      endProse(start)
+
+      for (const span of backtickSpans(text, start, end)) {
+        regions.push(span)
+      }
+
+      canIndent = true
+      continue
+    }
+
+    if (item) {
+      endProse(start)
+    }
+
+    if (proseStart === null) {
+      proseStart = start
+    }
+
+    canIndent = false
+  }
+
+  if (fence !== null) {
+    regions.push([fenceStart, text.length])
+  } else {
+    endProse(text.length)
   }
 
   return regions

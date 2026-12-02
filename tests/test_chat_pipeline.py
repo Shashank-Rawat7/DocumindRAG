@@ -27,7 +27,7 @@ from app.rag.chat_pipeline import (
     recover_request,
     run_chat_pipeline,
 )
-from app.rag.chat_prompt import PromptBuildError
+from app.rag.chat_prompt import SYSTEM_PROMPT_V1, SYSTEM_PROMPT_V2, PromptBuildError
 from app.rag.chat_provider import (
     ProviderUsage,
     completed,
@@ -622,12 +622,16 @@ def test_is_storable_rejects_every_whitespace_only_string(blank):
     assert pipeline._is_storable(f"{blank}a{blank}") is True
 
 
-@pytest.mark.parametrize("blank", BLANKS)
+# A tab at the start of a line is indented code, and code is content: "\t[9]\t" is published.
+MARKER_BLANKS = [blank for blank in BLANKS if blank != "\t"]
+
+
+@pytest.mark.parametrize("blank", MARKER_BLANKS)
 @pytest.mark.parametrize("with_usage", [True, False], ids=["usage", "no_usage"])
-def test_an_answer_that_is_blank_after_marker_removal_fails_as_invalid_response(
+def test_an_answer_of_only_an_invalid_marker_and_blanks_fails_as_invalid_response(
     owner, world, blank, with_usage
 ):
-    """The invalid marker [9] is removed, leaving only whitespace: never published."""
+    """Nothing but an invalid marker and whitespace is never published."""
     rid = make_request(owner)
     provider = ScriptedProvider(
         [completed(f"{blank}[9]{blank}", USAGE if with_usage else None)]
@@ -652,6 +656,160 @@ def test_malformed_citation_markers_do_not_make_an_answer_unpublishable(owner, w
     )
     assert result.outcome is PipelineOutcome.ANSWERED
     assert citation_count() == 1
+
+
+# ---------------------------------------------------------------- citations: published as generated
+
+
+def citation_rows():
+    return [
+        tuple(r)
+        for r in rows(
+            "SELECT ordinal, marker FROM message_citations ORDER BY message_id, ordinal"
+        )
+    ]
+
+
+def invalid_marker_messages(caplog):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if "invalid_citation_markers" in r.getMessage()
+    ]
+
+
+# (answer, the stored (ordinal, marker) rows, the number of invalid markers)
+PUBLISHED_ANSWERS = [
+    ("Valid [1] and [2].", [(1, 1), (2, 2)], 0),
+    ("The sources do not answer this.", [], 0),
+    ("Claim [9].", [], 1),
+    ("Claim [9] and [2].", [(1, 2)], 1),
+    ("[3] then [1] [9] [2]", [(1, 3), (2, 1), (3, 2)], 1),
+    ("**bold [9]** [1] `[9]`", [(1, 1)], 1),
+    ("[1] a [[9]1] b", [(1, 1)], 1),
+    ("arr[0] and Section [12] [007]", [], 3),
+    ("Only code `[1]` and `[9]`.", [], 0),
+    ("```\na[0] = x[1]\n```\nsee [2]", [(1, 2)], 0),
+    ("~~~\narr[0]\n~~~\n[3]", [(1, 3)], 0),
+    ("text\n\n    arr[0]\n\n  [1] keeps  its\tspacing \r\n", [(1, 1)], 0),
+    ("Only a list [1, 9] and a range [1-3].", [], 0),
+    ("\t[9]", [], 0),  # indented code is content, not an invalid marker
+    ("    [1]", [], 0),  # code: no citation, and the answer is still published
+    ("[9]\n\n    [1]", [], 1),
+]
+
+
+@pytest.mark.parametrize(("content", "citations", "invalid"), PUBLISHED_ANSWERS)
+def test_an_answer_is_published_exactly_as_generated(
+    owner, world, caplog, content, citations, invalid
+):
+    caplog.set_level(logging.DEBUG)
+    rid = make_request(owner)
+    provider = ScriptedProvider([completed(content, USAGE)])
+    result = run(owner, rid, provider)
+    assert result.outcome is PipelineOutcome.ANSWERED
+    assert len(provider.calls) == 1
+    assert request_row(rid).status == "succeeded"
+    assert statuses(rid) == [("succeeded", 70)]
+    stored = rows("SELECT content FROM messages WHERE role = 'assistant'")
+    assert [r[0] for r in stored] == [content]
+    assert citation_rows() == citations
+    expected_log = (
+        [f"chat pipeline request_id={rid} invalid_citation_markers={invalid}"]
+        if invalid
+        else []
+    )
+    assert invalid_marker_messages(caplog) == expected_log
+
+
+def test_replay_after_publishing_invalid_markers_never_calls_the_provider(
+    owner, world
+):
+    rid = make_request(owner)
+    run(owner, rid, ScriptedProvider([completed("Claim [9] and [1].", USAGE)]))
+    before = snapshot()
+    provider = ScriptedProvider([])
+    again = run(owner, rid, provider)
+    assert again.outcome is PipelineOutcome.REPLAYED_SUCCESS
+    assert provider.calls == [] and snapshot() == before
+    assert statuses(rid) == [("succeeded", 70)]
+
+
+@pytest.mark.parametrize("with_usage", [True, False], ids=["usage", "no_usage"])
+@pytest.mark.parametrize("content", ["[9]", " [9][8]\n[007] "])
+def test_an_answer_of_only_invalid_markers_is_charged_once_and_publishes_nothing(
+    owner, world, content, with_usage
+):
+    rid = make_request(owner)
+    provider = ScriptedProvider([completed(content, USAGE if with_usage else None)])
+    result = run(owner, rid, provider)
+    assert (result.outcome, result.error_code) == (
+        PipelineOutcome.FAILED,
+        codes.INVALID_RESPONSE,
+    )
+    assert len(provider.calls) == 1
+    (attempt,) = attempt_history(rid)
+    if with_usage:
+        assert (attempt.status, attempt.charged_tokens) == ("failed_with_usage", 70)
+    else:
+        assert attempt.status == "uncertain"
+        assert attempt.charged_tokens == attempt.reserved_tokens > 0
+    assert_failed(rid, codes.INVALID_RESPONSE)
+    assert (message_count(), citation_count()) == (0, 0)
+
+    before = snapshot()
+    replay_provider = ScriptedProvider([])
+    again = run(owner, rid, replay_provider)
+    assert (again.outcome, again.error_code) == (
+        PipelineOutcome.REPLAYED_FAILURE,
+        codes.INVALID_RESPONSE,
+    )
+    assert replay_provider.calls == [] and snapshot() == before
+
+
+def test_the_invalid_marker_log_line_carries_no_answer_or_source_text(
+    owner, world, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    for content in (f"{SECRET_ANSWER} [9]", f"{SECRET_ANSWER} [1] [[9]1]"):
+        run(owner, make_request(owner), ScriptedProvider([completed(content, USAGE)]))
+    assert len(invalid_marker_messages(caplog)) == 2
+    for forbidden in (QUESTION, SECRET_ANSWER, "chunk number", "[1]", "[9]", "d.txt"):
+        assert forbidden not in caplog.text
+
+
+def test_a_citation_step_that_raises_settles_as_internal_error(
+    owner, world, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(SECRET_EXC)
+
+    monkeypatch.setattr(pipeline, "resolve_citations", boom)
+    rid = make_request(owner)
+    content = f"{SECRET_ANSWER} [1] [9]"
+    result = run(owner, rid, ScriptedProvider([completed(content, USAGE)]))
+    assert (result.outcome, result.error_code) == (
+        PipelineOutcome.FAILED,
+        codes.INTERNAL_ERROR,
+    )
+    assert statuses(rid) == [("failed_with_usage", 70)]
+    assert_failed(rid, codes.INTERNAL_ERROR)
+    assert (message_count(), citation_count()) == (0, 0)
+    assert SECRET_EXC not in caplog.text and SECRET_ANSWER not in caplog.text
+
+
+# ---------------------------------------------------------------- the active prompt
+
+
+def test_every_provider_call_receives_the_v1_system_prompt(owner, world):
+    provider = ScriptedProvider([rate_limited(10), completed("Fine [1].", USAGE)])
+    result = run(owner, make_request(owner), provider)
+    assert result.outcome is PipelineOutcome.ANSWERED
+    # the first call and the retry, exactly as the provider received them
+    assert [system for system, _ in provider.calls] == [SYSTEM_PROMPT_V1] * 2
+    assert SYSTEM_PROMPT_V1 != SYSTEM_PROMPT_V2
 
 
 # ---------------------------------------------------------------- D11: transaction boundaries

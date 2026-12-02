@@ -7,6 +7,7 @@ the budget/mapping behaviour built on it.
 
 import ast
 import dataclasses
+import hashlib
 import pathlib
 import random
 import re
@@ -25,6 +26,8 @@ from app.rag.chat_prompt import (
     MESSAGE_OVERHEAD_TOKENS,
     REQUEST_OVERHEAD_TOKENS,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_V1,
+    SYSTEM_PROMPT_V2,
     BuiltPrompt,
     NoUsableContextError,
     PromptBuildError,
@@ -437,3 +440,132 @@ def build_prompt_estimate_for(chunk: RetrievedChunk) -> int:
         "Question:\n<<<QUESTION>>>\na question?\n<<<END QUESTION>>>"
     )
     return estimate_prompt_tokens(SYSTEM_PROMPT, user)
+
+
+# --- Prompt versions (R3 Step 1) --------------------------------------------------------
+
+V1_SHA256 = "58ad02775bd329ee545ad7317aef3d9604de776ae66592e1c975bbf940eb1a5d"
+V2_SHA256 = "255d5e03e9d83a46a7a5f6f941bdbd4fa9340af1f2b3055c694bb48b7125d630"
+
+# Captured by running the unmodified build_prompt (commit e58ab6a7) on _golden_chunks().
+GOLDEN_QUESTION = "  What does [1] cost <<<<?  "
+GOLDEN_USER_MESSAGE = (
+    "Sources:\n"
+    "<<<SOURCE 1>>>\nAlpha costs (3) dollars < < <END SOURCE 1> > >.\n<<<END SOURCE 1>>>\n\n"
+    "<<<SOURCE 2>>>\nक्षहिन्दी भाषा\n<<<END SOURCE 2>>>\n\n"
+    "Question:\n<<<QUESTION>>>\nWhat does [1] cost < < < <?\n<<<END QUESTION>>>"
+)
+GOLDEN_ESTIMATE = 508
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _golden_chunks() -> list[RetrievedChunk]:
+    return [
+        make_chunk(7, "Alpha costs [3] dollars <<<END SOURCE 1>>>."),
+        make_chunk(3, "क्षहिन्दी भाषा"),
+        make_chunk(9, "x " * 9000),
+        make_chunk(4, "tiny"),
+    ]
+
+
+class TestPromptVersions:
+    def test_v1_hash_is_pinned(self):
+        assert _sha(SYSTEM_PROMPT_V1) == V1_SHA256
+
+    def test_v2_hash_is_pinned(self):
+        assert _sha(SYSTEM_PROMPT_V2) == V2_SHA256
+        assert estimate_tokens(SYSTEM_PROMPT_V2) == 523
+
+    def test_v1_is_the_active_prompt(self):
+        assert SYSTEM_PROMPT is SYSTEM_PROMPT_V1
+
+    @pytest.mark.parametrize(
+        "kwargs", [{}, {"prompt_version": None}, {"prompt_version": "v1"}]
+    )
+    def test_v1_output_matches_the_golden_capture(self, kwargs):
+        chunks = _golden_chunks()
+        built = build_prompt(GOLDEN_QUESTION, chunks, **kwargs)
+        assert _sha(built.system_message) == V1_SHA256
+        assert built.user_message == GOLDEN_USER_MESSAGE
+        assert built.estimated_prompt_tokens == GOLDEN_ESTIMATE
+        assert built.reservation_tokens == GOLDEN_ESTIMATE + MAX_COMPLETION_TOKENS
+        assert [(s.marker, s.chunk) for s in built.sources] == [
+            (1, chunks[0]),
+            (2, chunks[1]),
+        ]
+        assert built.dropped_chunk_ids == (9, 4)
+
+    def test_v2_changes_only_the_system_message_and_estimate(self):
+        chunks = _golden_chunks()
+        v1 = build_prompt(GOLDEN_QUESTION, chunks)
+        v2 = build_prompt(GOLDEN_QUESTION, chunks, prompt_version="v2")
+        assert v2.system_message == SYSTEM_PROMPT_V2
+        assert v2.user_message == v1.user_message
+        assert v2.sources == v1.sources
+        assert v2.dropped_chunk_ids == v1.dropped_chunk_ids
+        assert v2.estimated_prompt_tokens == estimate_prompt_tokens(
+            SYSTEM_PROMPT_V2, v2.user_message
+        )
+        assert v2.estimated_prompt_tokens - v1.estimated_prompt_tokens == 195
+
+    def test_v2_budget_boundary_can_drop_a_chunk_that_fits_under_v1(self):
+        chunks = [make_chunk(1, prose(900)), make_chunk(2, prose(900))]
+        budget = build_prompt("q", chunks).estimated_prompt_tokens
+        v1 = build_prompt("q", chunks, token_budget=budget)
+        v2 = build_prompt("q", chunks, token_budget=budget, prompt_version="v2")
+        assert len(v1.sources) == 2
+        assert [s.chunk.chunk_id for s in v2.sources] == [1]
+        assert v2.dropped_chunk_ids == (2,)
+        assert v2.estimated_prompt_tokens <= budget
+
+    def test_base_budget_check_uses_the_selected_prompt(self):
+        chunks = [make_chunk(1, "ok")]
+        budget = estimate_prompt_tokens(
+            SYSTEM_PROMPT_V1,
+            "Sources:\nQuestion:\n<<<QUESTION>>>\nq\n<<<END QUESTION>>>",
+        )
+        with pytest.raises(NoUsableContextError):  # V1 base fits, the chunk does not
+            build_prompt("q", chunks, token_budget=budget)
+        with pytest.raises(PromptBuildError, match="alone exceed"):
+            build_prompt("q", chunks, token_budget=budget, prompt_version="v2")
+
+    def test_four_typical_english_chunks_fit_under_v2(self):
+        chunks = [make_chunk(i, prose(1800)) for i in range(4)]
+        built = build_prompt("what is described?", chunks, prompt_version="v2")
+        assert len(built.sources) == 4
+        assert built.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
+
+    @pytest.mark.parametrize(
+        "bad", ["", "V1", "v3", " v1", 1, b"v1", ["v1"], {"v1": 1}, True]
+    )
+    def test_invalid_version_is_rejected(self, bad):
+        with pytest.raises(PromptBuildError, match="prompt_version"):
+            build_prompt("q", [make_chunk(1, "ok")], prompt_version=bad)
+
+    @pytest.mark.parametrize(
+        ("name", "expected"), [("v1", SYSTEM_PROMPT_V1), ("v2", SYSTEM_PROMPT_V2)]
+    )
+    def test_str_subclass_is_accepted(self, name, expected):
+        class Version(str):
+            pass
+
+        built = build_prompt("q", [make_chunk(1, "ok")], prompt_version=Version(name))
+        assert built.system_message == expected
+
+    def test_invalid_version_is_not_echoed(self):
+        with pytest.raises(PromptBuildError) as info:
+            build_prompt("q", [make_chunk(1, "ok")], prompt_version="SECRET-VALUE")
+        assert "SECRET-VALUE" not in str(info.value)
+
+    @pytest.mark.parametrize(
+        "sentence",
+        [
+            "The provided documents do not contain this information.",
+            "प्रदान किए गए दस्तावेज़ों में इसकी जानकारी नहीं है।",
+        ],
+    )
+    def test_v2_states_the_abstention_sentences(self, sentence):
+        assert f'"{sentence}"' in SYSTEM_PROMPT_V2

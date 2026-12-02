@@ -1063,8 +1063,15 @@ def test_ordinals_that_do_not_follow_first_appearance_are_flagged(built):
     assert any(v.startswith("I8: ") and "first appearance" in v for v in found), found
 
 
-def test_a_marker_kept_in_the_answer_without_a_citation_is_flagged(built):
-    cite(built, "A [1] and B [2].", [(1, 1, 0)])
+def test_an_uncited_marker_left_in_the_answer_is_legal(built):
+    """Invalid markers stay in the published text, and the observer cannot know how many
+    sources there were, so a ``[n]`` without a citation row is not a violation."""
+    cite(built, "A [9] then [1] and B [2].", [(1, 1, 0)])
+    assert built.violations() == []
+
+
+def test_an_uncited_marker_does_not_hide_a_wrong_citation_order(built):
+    cite(built, "A [9] then B [2] then C [1].", [(1, 1, 0), (2, 2, 1)])
     found = built.violations()
     assert any(v.startswith("I8: ") and "first appearance" in v for v in found), found
 

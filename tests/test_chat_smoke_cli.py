@@ -1306,6 +1306,15 @@ class TestInvariantsAreEnforced:
         )
         assert report["scenarios"]["S1"]["status"] == "PASS" and code == EXIT_OK
 
+    def test_invalid_markers_in_the_answer_are_observed_not_failed(self, h):
+        h.wire.script = [ok(content="[1] The key is stored, see Section [12].")]
+        code, report, _, _ = h.run("--execute-live")
+        checks = {c["name"]: c for c in report["scenarios"]["S1"]["checks"]}
+        assert checks["citation_markers_resolve"]["ok"] is True
+        assert checks["answer_invalid_markers"]["ok"] is False
+        assert checks["answer_invalid_markers"]["required"] is False
+        assert report["scenarios"]["S1"]["status"] == "PASS" and code == EXIT_OK
+
     def test_s2_detects_new_rows(self, done, monkeypatch):
         h, pre, handles = done
         original = cli.submit_question

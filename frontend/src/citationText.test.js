@@ -2,6 +2,8 @@
 // and code rules, marker versus ordinal, and malformed data. No React and no network here.
 import { describe, expect, it } from 'vitest'
 
+// The decision table the backend scanner is tested against too (tests/test_chat_citations.py).
+import parity from './test/citation_parity_cases.json'
 import { codeRegions, pageText, readCitationSpan, splitAnswerText, usableCitations } from './citationText'
 
 // A citation in the shape the backend sends (all eleven fields).
@@ -58,10 +60,36 @@ describe('codeRegions', () => {
 
   it('treats an unclosed run as plain text', () => {
     expect(codeRegions('a ` b')).toEqual([])
-    expect(codeRegions('```\nnever closed')).toEqual([])
   })
 
-  it('finds nothing in text with no backticks, or in nothing', () => {
+  it('protects everything after an unclosed fence', () => {
+    expect(codeRegions('```\nnever closed\n')).toEqual([[0, 17]])
+  })
+
+  it('stops a region before the final line break', () => {
+    expect(codeRegions('a\n\n    b\n    c\n')).toEqual([
+      [3, 8],
+      [9, 14],
+    ])
+    expect(codeRegions('> ```\n> a\nb')).toEqual([[0, 9]])
+  })
+
+  it('treats a heading as a block of its own', () => {
+    expect(codeRegions('# a `b\nc `d')).toEqual([])
+    expect(codeRegions('# use `x`\nplain')).toEqual([[6, 9]])
+  })
+
+  it('finds tilde fences and indented code', () => {
+    expect(codeRegions('~~~\n[1]\n~~~')).toEqual([[0, 11]])
+    expect(codeRegions('    [1]')).toEqual([[0, 7]])
+  })
+
+  it('gives the same regions on repeated calls (no shared regular-expression state)', () => {
+    const text = '- ```\n  a\n  ```\n`b`'
+    expect(codeRegions(text)).toEqual(codeRegions(text))
+  })
+
+  it('finds nothing in plain text, or in nothing', () => {
     expect(codeRegions('plain [1]')).toEqual([])
     expect(codeRegions('')).toEqual([])
   })
@@ -295,6 +323,41 @@ describe('splitAnswerText', () => {
     const parts = splitAnswerText('[1]', [cite(1, 1, { page_start: 3, page_end: 4 })])
     expect(parts.sources).toEqual([{ ordinal: 1, marker: 1, pages: 'pages 3–4', referenced: true }])
     expect(JSON.stringify(parts)).not.toMatch(/a{64}|b{64}|document_id|chunk_index|offset/)
+  })
+})
+
+describe('parity with the backend scanner', () => {
+  it.each(parity.cases)('$name', ({ answer, markers: expected, citations }) => {
+    // A message that has a citation for every source, so that only validity and code decide.
+    const all = Array.from({ length: parity.sources }, (_, index) => cite(index + 1, index + 1))
+    const regions = codeRegions(answer)
+    const starts = new Set()
+    let offset = 0
+
+    for (const segment of splitAnswerText(answer, all).segments) {
+      if (segment.type === 'marker') {
+        starts.add(offset)
+      }
+
+      offset += segment.text.length
+    }
+
+    // Decisions per occurrence, in order. Offsets differ from Python's and are not compared.
+    const decisions = [...answer.matchAll(/\[[0-9]{1,3}\]/g)].map((match) => {
+      if (regions.some(([start, end]) => start <= match.index && match.index < end)) {
+        return [match[0], 'code']
+      }
+
+      return [match[0], starts.has(match.index) ? 'valid' : 'invalid']
+    })
+
+    expect(decisions).toEqual(expected)
+    expect([
+      ...new Set(
+        decisions.filter(([, decision]) => decision === 'valid').map(([token]) => Number(token.slice(1, -1))),
+      ),
+    ]).toEqual(citations)
+    expect(joined(splitAnswerText(answer, all))).toBe(answer)
   })
 })
 

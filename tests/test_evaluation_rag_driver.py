@@ -130,10 +130,9 @@ def test_published_answer_is_captured_with_verified_context_and_identity(tmp_pat
     assert record.pipeline_outcome is PipelineOutcome.ANSWERED
     assert record.outcome_category is OutcomeCategory.O1_PUBLISHED
     assert record.final_attempt_status is AttemptStatus.SUCCEEDED
-    # raw answer and published answer are different artifacts: the invalid [9] marker was removed
+    # the answer is published exactly as generated: the invalid [9] marker stays and is only counted
     assert record.raw_answer_sha256 == sha256_text(raw)
-    assert record.published_answer_sha256 == sha256_text("Chunk zero says so [1] and also.")
-    assert record.raw_answer_sha256 != record.published_answer_sha256 and record.invalid_marker_count == 1
+    assert record.published_answer_sha256 == record.raw_answer_sha256 and record.invalid_marker_count == 1
     # the prompt captured for the provider is the prompt the pipeline built
     assert driver.evidence.read_prompts("q1")[1] == inner.calls[0]
     assert record.provider_calls[0].system_sha256 == sha256_text(inner.calls[0][0])
@@ -198,7 +197,7 @@ def test_unusable_with_usage_is_generated_but_unpublished(tmp_path, world):
     assert record.raw_answer_sha256 is None  # an unusable result has no answer
 
 
-def test_answer_empty_after_marker_removal_keeps_the_raw_answer_but_publishes_nothing(tmp_path, world):
+def test_an_answer_of_only_invalid_markers_keeps_the_raw_answer_but_publishes_nothing(tmp_path, world):
     driver, _ = make_driver(tmp_path, world, [completed("[9]", USAGE)])
     (record,) = driver.run([question()]).questions
     assert record.outcome_category is OutcomeCategory.O3_FAILED_GENERATED_UNPUBLISHED
@@ -247,8 +246,8 @@ def test_the_hook_receives_the_persisted_citation_count(tmp_path, world, raw, co
 
 
 def record_text(driver, record):
-    """The published text is the one whose hash the record carries (invalid markers already removed)."""
-    for candidate in ("Chunk zero says so [1] and also.", "Nothing is cited here."):
+    """The published text is the one whose hash the record carries (the answer as generated)."""
+    for candidate in ("Chunk zero says so [1] and also [9].", "Nothing is cited here."):
         if sha256_text(candidate) == record.published_answer_sha256:
             return candidate
     raise AssertionError("unexpected published answer")

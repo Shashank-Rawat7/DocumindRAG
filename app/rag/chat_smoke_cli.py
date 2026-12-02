@@ -1350,17 +1350,24 @@ def verify_s1(
     )
     try:
         resolved = resolve_citations(answer, prompt.sources)
-        resolves = (
-            resolved.text == answer
-            and resolved.invalid_marker_count == 0
-            and [(c.ordinal, c.marker, c.chunk.chunk_id) for c in resolved.citations]
-            == [(c["ordinal"], c["marker"], c["chunk_id"]) for c in citations]
-        )
+        resolves = resolved.text == answer and [
+            (c.ordinal, c.marker, c.chunk.chunk_id) for c in resolved.citations
+        ] == [(c["ordinal"], c["marker"], c["chunk_id"]) for c in citations]
         add(
             Check(
                 "citation_markers_resolve",
                 resolves,
                 "stored answer re-resolved against the prompt sources",
+            )
+        )
+        # Invalid markers stay in a published answer: observed, never a failure. A syntactic
+        # count, not a measure of grounding or hallucination.
+        add(
+            Check(
+                "answer_invalid_markers",
+                resolved.invalid_marker_count == 0,
+                f"{resolved.invalid_marker_count} invalid marker(s) outside code",
+                required=False,
             )
         )
     except Exception as exc:  # noqa: BLE001

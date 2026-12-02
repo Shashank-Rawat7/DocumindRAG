@@ -165,7 +165,8 @@ def render_markdown(result: BaselineResult) -> str:
         lines.append(f"citations: persisted {c.citations_persisted}; eligible {c.citations_eligible}; "
                      f"valid {c.citations_valid}; invalid {c.citations_invalid}; unscorable {c.citations_unscorable}")
         lines.append(f"invalid-marker occurrences: {c.invalid_markers_removed} in published answers "
-                     f"({c.invalid_markers_verified} with verified context)")
+                     f"({c.invalid_markers_verified} with verified context; a syntactic count, "
+                     "not a measure of grounding or hallucination)")
         lines.append(f"phrase-match proxy: abstain {c.abstain} (numerator); mixed {c.mixed}; none {c.none} "
                      "(a heuristic phrase match, not a correctness metric; mixed is not in the numerator)")
         if c.citations_invalid:

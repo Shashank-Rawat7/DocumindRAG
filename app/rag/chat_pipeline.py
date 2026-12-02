@@ -446,10 +446,16 @@ def run_chat_pipeline(
         MARK_REJECTED    reject_and_fail_request (one transaction, charge 0)
         MARK_RATE_LIMITED mark_rate_limited, then one retry or fail_request
 
+    A completed answer is published exactly as generated: invalid citation markers stay in
+    the text, get no citation, and only their number is logged. It fails as
+    ``invalid_response`` if it is nothing but invalid markers outside code and whitespace,
+    or is not storable.
+
     A raised exception from ``provider.generate`` is settled as UNCERTAIN / ``internal_error``.
     Retrieval and generation never run inside a database transaction: the question is embedded
     first (D11), retrieval is one short read-only transaction, and the session must arrive with
-    no transaction open. Nothing is logged but ids, outcome names and exception class names.
+    no transaction open. Nothing is logged but ids, outcome names, exception class names and
+    the number of invalid citation markers.
     """
     _check_id("owner_id", owner_id)
     _check_id("request_id", request_id)
@@ -673,7 +679,14 @@ def run_chat_pipeline(
             return _fail_after_generation(
                 db, owner_id, request_id, attempt_id, codes.INTERNAL_ERROR, result
             )
-        if not _is_storable(resolved.text):
+        if resolved.invalid_marker_count:
+            # A syntactic count only: not a measure of grounding or hallucination.
+            logger.warning(
+                "chat pipeline request_id=%s invalid_citation_markers=%d",
+                request_id,
+                resolved.invalid_marker_count,
+            )
+        if resolved.only_invalid_markers or not _is_storable(resolved.text):
             return _fail_after_generation(
                 db, owner_id, request_id, attempt_id, codes.INVALID_RESPONSE, result
             )

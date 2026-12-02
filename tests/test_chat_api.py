@@ -650,6 +650,78 @@ def test_a_provider_failure_is_mapped_on_the_first_call_and_replayed_after(
     assert count("messages") == 0
 
 
+@pytest.mark.parametrize(
+    ("content", "citations"),
+    [
+        ("The first chunk says so [9].", 0),
+        ("The first chunk says so [1] and [[9]1].", 1),
+    ],
+    ids=["invalid_only_beside_text", "mixed"],
+)
+def test_invalid_markers_are_published_verbatim_and_replay_identically(
+    api, wired, auth_headers, alice, content, citations
+):
+    make_world(alice)
+    wired.provider._script.append(completed(content, USAGE))
+
+    first = ask(api, auth_headers)
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["status"] == "answered"
+    assert first_body["replayed"] is False
+    ((role, stored),) = rows(
+        "SELECT role, content FROM messages WHERE role = 'assistant'"
+    )
+    assert (role, stored) == ("assistant", content)
+    ((request_id, status),) = rows("SELECT id, status FROM chat_requests")
+    assert status == "succeeded"
+    assert [(a.status, a.charged_tokens) for a in attempt_history(request_id)] == [
+        ("succeeded", 70)
+    ]
+    assert (count("messages"), count("message_citations")) == (2, citations)
+    before = snapshot()
+    citations_before = rows("SELECT * FROM message_citations ORDER BY id")
+
+    replay = ask(api, auth_headers)
+    assert replay.status_code == 200, replay.text
+    replay_body = replay.json()
+    assert replay_body["replayed"] is True
+    # The replay differs from the first response in the replayed flag only.
+    assert {**replay_body, "replayed": False} == first_body
+    for message in ("user_message", "assistant_message"):
+        assert replay_body[message] == first_body[message]  # id, seq, role, content, citations
+    assert replay_body["assistant_message"]["content"] == content
+    assert len(replay_body["assistant_message"]["citations"]) == citations
+    assert len(wired.provider.calls) == 1
+    assert snapshot() == before
+    assert rows("SELECT * FROM message_citations ORDER BY id") == citations_before
+
+
+def test_an_answer_of_only_invalid_markers_is_a_502_and_replays_identically(
+    api, wired, auth_headers, alice
+):
+    make_world(alice)
+    wired.provider._script.append(completed("[9]", USAGE))
+    detail = map_error_code(codes.INVALID_RESPONSE).detail
+
+    first = ask(api, auth_headers)
+    assert (first.status_code, first.json()) == (502, {"detail": detail})
+    ((request_id, status, error_code),) = rows(
+        "SELECT id, status, error_code FROM chat_requests"
+    )
+    assert (status, error_code) == ("failed", codes.INVALID_RESPONSE)
+    assert [(a.status, a.charged_tokens) for a in attempt_history(request_id)] == [
+        ("failed_with_usage", 70)
+    ]
+    before = snapshot()
+
+    replay = ask(api, auth_headers)
+    assert (replay.status_code, replay.content) == (first.status_code, first.content)
+    assert len(wired.provider.calls) == 1
+    assert snapshot() == before
+    assert (count("messages"), count("message_citations")) == (0, 0)
+
+
 def test_a_rate_limited_provider_is_a_503(api, wired, auth_headers, alice):
     make_world(alice)
     wired.provider._script.append(rate_limited())  # no retry-after: no sleep, no retry

@@ -53,9 +53,10 @@ Deliberately not asserted
       (NULL before ``mark_llm_started``, set after), so either is legal.
     * Which chunks were retrieved for the request: no retrieval snapshot is persisted (C9.4b
       decision), so citations are checked against the database, not against retrieval.
-    * Marker order inside answers that contain a backtick: finding code spans is the production
-      parser's job and is not re-implemented, so those answers get the presence check only. All
-      other answers must list their distinct markers in ordinal order (``_check_marker_order``).
+    * Marker order inside answers that may hold code (a backtick, ``~~~``, or a line indented
+      like code): finding code is the production parser's job and is not re-implemented, so
+      those answers get the presence check only. All other answers must show their cited
+      markers in ordinal order (``_check_marker_order``). An uncited ``[n]`` is legal text.
     * marker == ordinal: not an invariant. ordinal is the order of first appearance, marker is
       the n in ``[n]``; they differ whenever the answer cites ``[2]`` before ``[1]``.
     * source_version / source_sha256 of a citation against the document: the columns snapshot the
@@ -391,6 +392,8 @@ class _Message:
 
 
 _MARKER = re.compile(r"\[([0-9]{1,3})\]")
+# Anything that could make part of an answer code: such an answer is not order-checked.
+_MAY_HOLD_CODE = re.compile(r"`|~~~|(?:^|[\r\n])(?:[ \t]*>)*(?: {4}| {0,3}\t)")
 
 
 def _check_marker_order(
@@ -399,13 +402,13 @@ def _check_marker_order(
     """ordinal = order of first appearance of a distinct marker; marker = the n in ``[n]``.
 
     They are different numbers (an answer that cites ``[2]`` first stores ordinal 1, marker 2),
-    so equality of the two is NOT an invariant. What is: the stored answer keeps every valid
-    marker and removes every invalid one, so outside code spans its distinct markers, in order of
-    first appearance, are exactly the citations' markers by ordinal. Code spans make a literal
-    ``[n]`` uncited, and finding them is the production scanner's job, so an answer containing a
-    backtick is skipped rather than re-implemented here.
+    so equality of the two is NOT an invariant. What is: the answer is stored as generated, so
+    outside code every cited marker appears in it, and in order of first appearance they are the
+    citations' markers by ordinal. Other ``[n]`` forms are invalid markers left in the text. Code
+    makes a literal ``[n]`` uncited, and finding it is the production scanner's job, so an answer
+    that may hold code is skipped rather than re-implemented here.
     """
-    if "`" in answer:
+    if _MAY_HOLD_CODE.search(answer):
         return
     seen: list[int] = []
     for match in _MARKER.finditer(answer):
@@ -414,10 +417,10 @@ def _check_marker_order(
         if raw == str(number) and number not in seen:
             seen.append(number)
     cited = [c.marker for c in citations]
-    if seen != cited:
+    if [marker for marker in seen if marker in cited] != cited:
         add(
-            f"citation markers {cited} (by ordinal) are not the answer's markers {seen} "
-            "in order of first appearance"
+            f"citation markers {cited} (by ordinal) do not appear in the answer's markers "
+            f"{seen} in that order of first appearance"
         )
 
 

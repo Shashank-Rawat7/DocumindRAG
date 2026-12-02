@@ -41,8 +41,10 @@ expected population instead: the citation-evidence-alignment denominator and the
       (counted, not invalid). A citation that fails the match stays in the denominator and, through C11.1's
       ``citation_violations``, makes the run INCOMPLETE (never the official baseline).
   invalid_marker_incidence (A and U; auxiliary, Wilson)
-      published questions with at least one invalid marker removed / published questions with VERIFIED context.
+      published questions with at least one invalid marker / published questions with VERIFIED context.
       The total number of invalid-marker occurrences is reported separately (all published, and verified only).
+      Markers are matched syntactically and stay in the published answer: neither figure measures grounding
+      or hallucination.
   citation_evidence_alignment (A, Wilson)
       denominator: ALL EXPECTED answerable questions (26), recorded or not. Success: a published answer with at least one persisted citation row
       relevant to a gold span. Unpublished (failed, uncertain), uncited, non-aligned and missing questions score 0.
@@ -263,7 +265,7 @@ class SectionCounts:
     citations_unresolved: int  # persisted citations whose document has no corpus key (answerable; not relevant)
     citations_aligned_pooled: int  # descriptive only: relevant persisted citations of the precision questions
     citations_pooled_total: int  # descriptive only: persisted citations of the precision questions
-    invalid_markers_removed: int  # occurrences in all published answers
+    invalid_markers_removed: int  # historical name: occurrences in all published answers (none is removed)
     invalid_markers_verified: int  # occurrences in published answers with verified context
     abstain: int
     mixed: int

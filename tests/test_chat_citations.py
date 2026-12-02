@@ -1,8 +1,10 @@
 """Tests for app/rag/chat_citations.py (C9.2): pure functions, no database, no network."""
 
 import dataclasses
+import json
 import random
 import re
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +12,7 @@ from app.rag.chat_citations import (
     Citation,
     CitationInputError,
     CitationResult,
+    _code_regions,
     resolve_citations,
 )
 from app.rag.chat_prompt import PromptSource, build_prompt
@@ -44,7 +47,7 @@ def sources_for(count: int, *, first_id: int = 101) -> tuple[PromptSource, ...]:
 S3 = sources_for(3)
 
 
-def stripped(answer: str, sources=S3) -> str:
+def returned_text(answer: str, sources=S3) -> str:
     return resolve_citations(answer, sources).text
 
 
@@ -70,7 +73,7 @@ class TestMappingToExactChunks:
         for citation in result.citations:
             assert citation.chunk is retrieved[citation.marker - 1]
         assert result.invalid_marker_count == 1
-        assert f"[{dropped_marker}]" not in result.text
+        assert result.text == answer  # the invalid marker stays in the text, uncited
         cited_ids = {c.chunk.chunk_id for c in result.citations}
         assert not cited_ids & set(built.dropped_chunk_ids)
 
@@ -102,9 +105,10 @@ class TestMappingToExactChunks:
 class TestSourceValidation:
     def test_no_sources_means_every_marker_is_invalid(self):
         result = resolve_citations("a [1] b [2].", ())
-        assert result.text == "a b."
+        assert result.text == "a [1] b [2]."
         assert result.citations == ()
         assert result.invalid_marker_count == 2
+        assert result.only_invalid_markers is False
 
     @pytest.mark.parametrize(
         "bad",
@@ -155,7 +159,7 @@ class TestValidMarkers:
 
     def test_valid_markers_are_byte_identical(self):
         answer = "x  [1]\t[2]\r\n[3] y [1]."
-        assert stripped(answer) == answer
+        assert returned_text(answer) == answer
 
     def test_no_markers(self):
         result = resolve_citations("There is nothing to cite.", S3)
@@ -165,54 +169,36 @@ class TestValidMarkers:
 
     def test_valid_markers_beside_unicode_text_are_untouched(self):
         answer = "नमस्ते [1] 😀 और [2] 中文[3]。"
-        assert stripped(answer) == answer
+        assert returned_text(answer) == answer
 
 
-class TestInvalidMarkerRemoval:
+class TestInvalidMarkers:
     @pytest.mark.parametrize(
-        ("answer", "expected"),
+        "answer",
         [
-            ("claim [9].", "claim."),
-            ("claim [9], more", "claim, more"),
-            ("claim [8][9].", "claim."),
-            ("claim [8] [9].", "claim."),
-            ("claim [8]\t[9] more", "claim more"),
-            ("claim [8][9][7] more", "claim more"),
-            ("a [9] b", "a b"),
-            ("a [9]\nb", "a\nb"),
-            ("a [9]\r\nb", "a\r\nb"),
-            ("a [9]b", "a b"),
-            ("a[9]b", "ab"),
-            ("a[9] b", "a b"),
-            ("(see [9])", "(see)"),
-            ("[9] start", "start"),
-            ("    [9] indented", "    indented"),
-            ("\t[9]text", "\ttext"),
-            ("- [9] item", "- item"),
-            ("| a [9] | b |", "| a | b |"),
-            ("x [9][1]", "x [1]"),
-            ("x [1] [9].", "x [1]."),
-            ("x [9] [1].", "x [1]."),
-            ("x [1][9]", "x [1]"),
-            ("x [9]", "x"),
-            ("x [9]  \nnext", "x  \nnext"),
-            ("[9]", ""),
-            ("  [9]  ", "  "),
-            ("दावा [9]।", "दावा।"),
-            ('He said "yes [9]".', 'He said "yes".'),
-            ("see [9]: text", "see: text"),
-            ("两个[9]。", "两个。"),
+            "claim [9].",
+            "claim [8] [9] more",
+            "x [9][1]",
+            "**bold [9]**",
+            "    [9] indented\ncontinued [9]",
+            "a [9]\r\nb",
+            "[1] a [[9]1] b",
+            "[1] a [1, [9]2] b",
+            "दावा [9]।",
+            "[9]",
+            "  [9]  ",
+            "  keep   all\tthis [9] \n",
         ],
     )
-    def test_cases(self, answer, expected):
-        assert stripped(answer) == expected
+    def test_the_answer_is_never_changed(self, answer):
+        assert returned_text(answer) == answer
 
     @pytest.mark.parametrize(
         "marker", ["[0]", "[00]", "[007]", "[01]", "[4]", "[10]", "[99]", "[999]"]
     )
-    def test_invalid_markers_are_removed(self, marker):
+    def test_invalid_markers_are_counted_and_not_cited(self, marker):
         result = resolve_citations(f"claim {marker}.", S3)
-        assert result.text == "claim."
+        assert result.text == f"claim {marker}."
         assert result.invalid_marker_count == 1
         assert result.citations == ()
 
@@ -228,150 +214,163 @@ class TestInvalidMarkerRemoval:
             "empty [] brackets",
         ],
     )
-    def test_non_markers_are_left_exactly_alone(self, text):
+    def test_non_markers_are_neither_cited_nor_counted(self, text):
         result = resolve_citations(text, ())
         assert result.text == text
+        assert result.citations == ()
         assert result.invalid_marker_count == 0
+        assert result.only_invalid_markers is False
 
-    def test_four_digit_numbers_survive_next_to_real_markers(self):
-        result = resolve_citations("in [2020] [1] and [9] and [1999].", S3)
-        assert result.text == "in [2020] [1] and and [1999]."
-        assert [c.marker for c in result.citations] == [1]
-        assert result.invalid_marker_count == 1
-
-    def test_leading_zero_form_of_a_valid_number_is_invalid(self):
-        result = resolve_citations("a [01] b [1]", S3)
-        assert result.text == "a b [1]"
-        assert result.invalid_marker_count == 1
+    def test_a_mixed_answer_cites_only_its_valid_markers(self):
+        answer = "in [2020] [1] and [9] and [01] and [3]."
+        result = resolve_citations(answer, S3)
+        assert result.text == answer
+        assert [(c.ordinal, c.marker) for c in result.citations] == [(1, 1), (2, 3)]
+        assert result.invalid_marker_count == 2
+        assert result.only_invalid_markers is False
 
     def test_counts_every_invalid_occurrence(self):
         assert resolve_citations("a [8][9] [7] b [9]", S3).invalid_marker_count == 4
 
-    def test_unrelated_whitespace_and_formatting_are_preserved(self):
-        template = (
-            "Line one  with  double spaces.\r\n"
-            "\tTabbed line{m}.\n"
-            "\n"
-            "    indented   code-ish\n"
-            "- item  one\n"
-            "| a  | b  |\n"
-            "trailing spaces   \n"
-        )
-        assert stripped(template.format(m=" [9]")) == template.format(m="")
-        assert stripped(template.format(m=" [9] [8]")) == template.format(m="")
-
-    def test_nothing_to_remove_returns_the_text_unchanged(self):
-        answer = "  keep   all\tthis \n"
-        assert stripped(answer) == answer
-
-    def test_result_is_not_stripped_and_may_be_empty(self):
-        assert stripped("[9]") == ""
-        assert stripped("\n\n[9]\n") == "\n\n\n"
-
-    def test_removal_is_idempotent(self):
-        first = resolve_citations("a [9] b [1] c [8][7]. d[2]", S3)
-        second = resolve_citations(first.text, S3)
-        assert second.text == first.text
-        assert second.invalid_marker_count == 0
-        assert second.citations == first.citations
-
-
-class TestMarkdownEmphasis:
-    @pytest.mark.parametrize(
-        ("answer", "expected"),
-        [
-            ("**bold [9]**", "**bold**"),
-            ("*italic [9]*", "*italic*"),
-            ("~~strike [9]~~", "~~strike~~"),
-            ("__under [9]__", "__under__"),
-            ("***both [9]***", "***both***"),
-            ("**bold [9]** more", "**bold** more"),
-            ("*italic [9]*.", "*italic*."),
-            ("**bold [9].**", "**bold.**"),
-            ("**bold [8][9]**", "**bold**"),
-            ("**bold [8] [9]** end", "**bold** end"),
-            ("a **bold [9]**\nnext", "a **bold**\nnext"),
-            ("(*italic [9]*)", "(*italic*)"),
-        ],
-    )
-    def test_space_before_a_closing_emphasis_run_goes_with_the_marker(
-        self, answer, expected
-    ):
-        assert stripped(answer) == expected
+    def test_ordinary_text_that_looks_like_a_marker_is_counted_syntactically(self):
+        """A documented limitation: the count is not a grounding measure."""
+        answer = "arr[0] and arr[1], see Section [12]."
+        result = resolve_citations(answer, S3)
+        assert result.text == answer
+        assert [c.marker for c in result.citations] == [1]
+        assert result.invalid_marker_count == 2
 
     @pytest.mark.parametrize(
-        ("answer", "expected"),
+        "answer",
         [
-            ("claim [9]*italic*", "claim *italic*"),
-            ("claim [9]**bold** x", "claim **bold** x"),
-            ("claim [9]~~gone~~", "claim ~~gone~~"),
-            ("claim [9]_it_", "claim _it_"),
+            "[9]",
+            "  [9]  ",
+            "[0]\n[9] [007]\r\n",
+            "\u00a0[9]\u2003",
+            "[9][8]",
         ],
     )
-    def test_space_before_an_opening_emphasis_run_stays(self, answer, expected):
-        assert stripped(answer) == expected
+    def test_only_invalid_markers_and_whitespace(self, answer):
+        result = resolve_citations(answer, S3)
+        assert result.only_invalid_markers is True
+        assert result.text == answer and result.citations == ()
 
-    def test_valid_markers_inside_emphasis_are_untouched(self):
-        for answer in (
-            "**bold [1]**",
-            "*italic [2]*",
-            "~~strike [3]~~",
-            "**a [1] b [9]**",
-        ):
-            result = resolve_citations(answer, S3)
-            assert result.text == answer.replace(" [9]", "")
-
-    def test_emphasis_at_end_of_text_and_with_unicode(self):
-        assert stripped("**दावा [9]**") == "**दावा**"
-        assert stripped("*x [9]*") == "*x*"
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "",
+            "   ",
+            "[9].",
+            "Claim [9].",
+            "[9] [1]",
+            "[[9]1]",
+            "`[1]` [9]",
+            "```\n[9]\n```",
+            "\t[9]",  # indented code is content, so it is published
+            "    [9]",
+            "    [1]",
+            "[9]\n\n    [1]",
+            "[1]",
+            "# `[9]`",
+            "[2020]",
+        ],
+    )
+    def test_anything_else_is_not_only_invalid_markers(self, answer):
+        assert resolve_citations(answer, S3).only_invalid_markers is False
 
 
 class TestMarkdownCode:
-    def test_markers_inside_inline_code_are_literal(self):
-        answer = "use `arr[1]` and `x[9]` here [9]."
-        result = resolve_citations(answer, S3)
-        assert result.text == "use `arr[1]` and `x[9]` here."
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "`arr[0] and x[1]`",
+            "``a ` [9]``",
+            "```\narr[0] = x[1]\n```",
+            "~~~\narr[0] = x[1]\n~~~",
+            "```python\narr[0]\n```",
+            "````\n```\n[9]\n```\n````",
+            "```\n[9] never closed",
+            "    arr[0] = x[1]",
+            "\t[9]",
+            "> ```\n> arr[0]\n> ```",
+            "1. ```\n   arr[0]\n   ```",
+        ],
+    )
+    def test_markers_inside_code_are_neither_cited_nor_counted(self, code):
+        result = resolve_citations(code, S3)
+        assert result.text == code
         assert result.citations == ()
-        assert result.invalid_marker_count == 1
+        assert result.invalid_marker_count == 0
+        assert result.only_invalid_markers is False
 
-    def test_valid_looking_marker_in_code_is_not_a_citation(self):
-        result = resolve_citations("see `[1]` only", S3)
-        assert result.text == "see `[1]` only"
-        assert result.citations == ()
-
-    def test_fenced_blocks_are_untouched(self):
-        answer = "```\ndata[9]\n[1]\n```\nsee [1] and [9]."
+    def test_markers_outside_code_still_count(self):
+        answer = "use `arr[1]` here [9]:\n\n~~~\ndata[9]\n[1]\n~~~\nsee [2]."
         result = resolve_citations(answer, S3)
-        assert result.text == "```\ndata[9]\n[1]\n```\nsee [1] and."
-        assert [c.marker for c in result.citations] == [1]
+        assert result.text == answer
+        assert [c.marker for c in result.citations] == [2]
         assert result.invalid_marker_count == 1
-
-    def test_longer_fence_contains_a_shorter_one(self):
-        answer = "````\n```\n[9]\n```\n````\n[9]"
-        assert stripped(answer) == "````\n```\n[9]\n```\n````\n"
-
-    def test_double_backtick_span_may_contain_a_single_backtick(self):
-        answer = "``a ` [9]`` then [9]"
-        assert stripped(answer) == "``a ` [9]`` then"
 
     def test_unmatched_backtick_is_literal_and_protects_nothing(self):
-        assert stripped("a ` [9] b") == "a ` b"
-        assert stripped("```\n[9]\nno closing fence") == "```\n\nno closing fence"
+        assert resolve_citations("a ` [9] b", S3).invalid_marker_count == 1
 
-    def test_marker_next_to_code(self):
-        assert stripped("`x` [9].") == "`x`."
-        assert stripped("[9] `x`") == "`x`"
-        assert stripped("`a`[9]`b`") == "`a``b`"
+    @pytest.mark.parametrize(
+        ("text", "regions"),
+        [
+            ("a `b` c", [(2, 5)]),
+            ("x\n```\ncode\n```\ny", [(2, 14)]),
+            ("```\nnever closed\n", [(0, 17)]),
+            ("a\n\n    b\n    c\n", [(3, 8), (9, 14)]),
+            ("> ```\n> a\nb", [(0, 9)]),
+            ("# a `b\nc `d", []),
+            ("# use `x`\nplain", [(6, 9)]),
+        ],
+    )
+    def test_code_regions_stop_before_the_final_line_break(self, text, regions):
+        assert _code_regions(text) == regions
 
-    def test_code_after_a_removed_marker_stays_intact(self):
-        assert stripped("go [9] `f[8]()` now") == "go `f[8]()` now"
+
+PARITY = json.loads(
+    (
+        Path(__file__).parents[1]
+        / "frontend"
+        / "src"
+        / "test"
+        / "citation_parity_cases.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", PARITY["cases"], ids=lambda case: case["name"])
+def test_parity_case(case):
+    """The same table is checked against the frontend (citationText.test.js)."""
+    answer = case["answer"]
+    sources = sources_for(PARITY["sources"])
+    regions = _code_regions(answer)
+    decisions = []
+    for match in re.finditer(r"\[([0-9]{1,3})\]", answer):
+        raw, number = match[1], int(match[1])
+        if any(start <= match.start() < end for start, end in regions):
+            decision = "code"
+        elif raw == str(number) and 1 <= number <= len(sources):
+            decision = "valid"
+        else:
+            decision = "invalid"
+        decisions.append([match[0], decision])
+    assert decisions == case["markers"]
+
+    result = resolve_citations(answer, sources)
+    assert result.text == answer
+    assert [c.marker for c in result.citations] == case["citations"]
+    assert result.invalid_marker_count == sum(d == "invalid" for _, d in decisions)
+    assert result.only_invalid_markers is case["only_invalid"]
 
 
 class TestFuzzInvariants:
     """Random answers checked against a small independent oracle.
 
-    Pieces that contain backticks are always surrounded by separators, so code spans are
-    unambiguous and a simple regex can serve as the oracle.
+    Pieces that contain backticks are always surrounded by separators, fenced pieces stand on
+    their own lines and no line starts with a space or a tab, so there is no indented code and
+    a simple regex can serve as the oracle.
     """
 
     PIECES = (
@@ -389,7 +388,8 @@ class TestFuzzInvariants:
         "*",
         "`code[9]`",
         "`[1]`",
-        "```\nfence[8]\n```",
+        "\n```\nfence[8]\n```\n",
+        "\n~~~\nfence[2]\n~~~\n",
     )
     SEPARATORS = (" ", "  ", "\t", "\n", "\r\n")
     MARKERS = (
@@ -405,7 +405,7 @@ class TestFuzzInvariants:
         "[1, 2]",
     )
     MARKER = re.compile(r"\[([0-9]{1,3})\]")
-    CODE = re.compile(r"(```.*?```|`[^`\n]*`)", flags=re.DOTALL)
+    CODE = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", flags=re.DOTALL)
 
     def build(self, rng: random.Random) -> str:
         parts = [rng.choice(self.SEPARATORS)]
@@ -420,55 +420,34 @@ class TestFuzzInvariants:
             if "`" in piece and not parts[-1]:
                 parts[-1] = " "
         text = "".join(parts)
-        return re.sub(r"(?<=[^\s`])(?=`)", " ", text)
+        text = re.sub(r"(?<=[^\s`])(?=`)", " ", text)
+        return re.sub(r"(?<![^\n])[ \t]+", "", text)
 
     def is_valid(self, raw: str) -> bool:
         return raw == str(int(raw)) and int(raw) in (1, 2, 3)
 
-    def oracle_without_invalid_markers(self, answer: str) -> str:
-        pieces = self.CODE.split(answer)  # odd indexes are code spans
-        for index in range(0, len(pieces), 2):
-            pieces[index] = self.MARKER.sub(
-                lambda m: m.group(0) if self.is_valid(m.group(1)) else "", pieces[index]
-            )
-        return "".join(pieces)
-
-    def oracle_citations(self, answer: str) -> list[int]:
-        seen: list[int] = []
-        for index, piece in enumerate(self.CODE.split(answer)):
-            if index % 2:
-                continue
-            for m in self.MARKER.finditer(piece):
-                if self.is_valid(m.group(1)) and int(m.group(1)) not in seen:
-                    seen.append(int(m.group(1)))
-        return seen
+    def markers_outside_code(self, answer: str) -> list[str]:
+        pieces = self.CODE.split(answer)  # odd indexes are code
+        return [raw for piece in pieces[::2] for raw in self.MARKER.findall(piece)]
 
     def test_invariants_over_random_answers(self):
         rng = random.Random(12)
-
-        def core(value: str) -> str:
-            return re.sub(r"[ \t]", "", value)
-
         for _ in range(3000):
             answer = self.build(rng)
             result = resolve_citations(answer, S3)
+            found = self.markers_outside_code(answer)
+            cited = list(dict.fromkeys(int(r) for r in found if self.is_valid(r)))
+            invalid = [r for r in found if not self.is_valid(r)]
 
-            # Nothing but invalid markers and horizontal whitespace may change.
-            assert core(result.text) == core(
-                self.oracle_without_invalid_markers(answer)
+            assert result.text == answer
+            assert [c.marker for c in result.citations] == cited
+            assert result.invalid_marker_count == len(invalid)
+
+            residue = self.CODE.split(answer)
+            for index in range(0, len(residue), 2):
+                residue[index] = self.MARKER.sub(
+                    lambda m: m[0] if self.is_valid(m[1]) else "", residue[index]
+                )
+            assert result.only_invalid_markers is (
+                bool(invalid) and not cited and not "".join(residue).strip()
             )
-            assert result.text.count("\n") == answer.count("\n")
-            assert result.text.count("\r") == answer.count("\r")
-
-            # Code spans survive byte-for-byte and in order.
-            assert self.CODE.findall(result.text) == self.CODE.findall(answer)
-
-            # Valid markers survive in full; citations mirror first appearances.
-            for token in ("[1]", "[2]", "[3]"):
-                assert result.text.count(token) == answer.count(token)
-            assert [c.marker for c in result.citations] == self.oracle_citations(answer)
-
-            # Idempotent.
-            again = resolve_citations(result.text, S3)
-            assert again.text == result.text
-            assert again.invalid_marker_count == 0

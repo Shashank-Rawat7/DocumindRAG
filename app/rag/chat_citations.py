@@ -11,33 +11,41 @@ that was retrieved but dropped for budget can never be cited.
 What counts as a marker
 -----------------------
 Only an exact ``[n]`` with one to three ASCII digits, outside Markdown code. ``[2020]``
-(four digits), ``[1, 2]``, ``[1-3]`` and ``[a]`` are ordinary text and are left untouched.
-A marker is valid iff it has no leading zero and ``1 <= n <= k`` for ``k`` rendered sources.
-Invalid markers (``[0]``, ``[007]``, ``[9]`` with three sources) are removed.
+(four digits), ``[1, 2]``, ``[1-3]`` and ``[a]`` are ordinary text. A marker is valid iff it
+has no leading zero and ``1 <= n <= k`` for ``k`` rendered sources; every other marker
+(``[0]``, ``[007]``, ``[9]`` with three sources) is invalid.
+
+The answer is never changed
+---------------------------
+The returned text is the answer itself. No marker is removed, rewritten or moved: an invalid
+marker stays in the text, gets no citation and is only counted. The count is purely
+syntactic. It can include ordinary text that looks like a marker (``Section [12]``), and a
+valid-looking index such as ``arr[1]`` outside code is recorded as a citation, so it is not
+a measure of grounding or hallucination. ``only_invalid_markers`` is true when the answer is
+nothing but invalid markers outside code and whitespace; the caller decides what that means.
+Markers inside code are content, so ``[9]`` alone is marker-only but an indented ``    [9]``,
+or ``[9]`` followed by an indented code line, is not.
 
 Markdown code
 -------------
-Text inside inline code spans and fenced blocks is literal: markers there are neither
-counted nor removed. Code is detected CommonMark-style (a backtick run closes at the next run
-of the same length). A backtick run with no closing run is treated as literal text, so an
-unterminated fence does not protect the rest of the answer.
+Markers inside code are literal: neither citations nor counted. The scanner covers:
 
-Removal never normalizes whitespace globally. Only the removed marker group (consecutive
-invalid markers, optionally separated by spaces or tabs) and, where needed, the horizontal
-whitespace directly before it are deleted:
+* inline code: a backtick run closes at the next run of the same length within the same
+  block (a heading line is a block of its own); a run with no closing run is literal text;
+* fenced blocks opened by three or more backticks or tildes, also directly after a list item
+  marker or inside a block quote; the closing fence uses the same character and is at least
+  as long. An unclosed fence protects the rest of the answer, and a quoted fence ends where
+  the quote ends;
+* indented code: a line indented four or more columns at the start of the answer, after a
+  blank line, a heading or a closed fence, or after another indented code line, when no list
+  is open.
 
-* before punctuation, a closing bracket or quote, the end of a line, or a closing emphasis
-  run (``*``, ``_`` or ``~`` not followed by a letter or digit), the space before the group
-  goes too (``claim [9].`` -> ``claim.``, ``**bold [9]**`` -> ``**bold**``);
-* before a space, the group and the space before it go (``a [9] b`` -> ``a b``);
-* before anything else (a letter, digit, opening bracket or quote, or an opening emphasis
-  run such as ``*italic*``) the space before the group stays (``a [9]b`` -> ``a b``,
-  ``x [9][1]`` -> ``x [1]``, ``x [9]*it*`` -> ``x *it*``);
-* a group at the start of a line keeps the line's indentation and drops the space after it
-  (``    [9] x`` -> ``    x``).
-
-Valid markers and every other character are kept byte-for-byte. The returned text is not
-stripped: it may be empty or blank, and the caller decides what that means.
+This is not a CommonMark parser. Known limitations: indented code inside lists and block
+quotes is read as prose; escaped backticks, HTML blocks and nested containers are not
+interpreted; a thematic break such as ``- - -`` is taken for a list item.
+``frontend/src/citationText.js`` implements the same rules, and
+``frontend/src/test/citation_parity_cases.json`` holds the decisions both must reach:
+change them together.
 """
 
 from __future__ import annotations
@@ -51,32 +59,13 @@ from app.rag.chat_prompt import PromptSource
 from app.rag.retrieval import RetrievedChunk
 
 _MARKER = re.compile(r"\[([0-9]{1,3})\]")
-_HORIZONTAL_SPACE = " \t"
-_LINE_BREAKS = "\r\n"
-# Characters that close or end a phrase: the space before a removed marker is dropped.
-# Written as escapes: ideographic and fullwidth punctuation, closing quotes and guillemet,
-# Devanagari danda and double danda, and the ellipsis character.
-_CLOSERS = frozenset(
-    ".,;:!?)]}\"'"
-    + "\u3002\uff0c\u3001\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300d\u300f\u300b\u201d\u2019\u00bb\u0964\u0965\u2026"
-)
 
-
-_EMPHASIS_CHARS = "*_~"
-
-
-def _closes_emphasis(text: str, index: int) -> bool:
-    """True if a run of ``*``, ``_`` or ``~`` starts at ``index`` and closes emphasis.
-
-    A closing run is not followed by a letter or digit (``**bold**`` then space, punctuation
-    or end of text); an opening run is (``*italic*``), and must keep the space before it.
-    """
-    end = index
-    while end < len(text) and text[end] in _EMPHASIS_CHARS:
-        end += 1
-    if end == index:
-        return False
-    return end == len(text) or not text[end].isalnum()
+# One line with its line break (CRLF, CR or LF), or the unterminated last line.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
+_QUOTE = re.compile(r"[ \t]*(?:>[ \t]*)+")
+_LIST_ITEM = re.compile(r"[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$)")
+_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 
 
 class CitationInputError(Exception):
@@ -94,9 +83,11 @@ class Citation:
 
 @dataclass(frozen=True, slots=True)
 class CitationResult:
-    text: str  # the answer with invalid markers removed
+    text: str  # the answer, unchanged
     citations: tuple[Citation, ...]  # distinct valid markers, by first appearance
-    invalid_marker_count: int  # invalid marker occurrences removed from the text
+    invalid_marker_count: int  # syntactically invalid marker occurrences outside code
+    # nothing but invalid markers outside code and whitespace (code counts as content)
+    only_invalid_markers: bool = False
 
 
 def _check_sources(sources: object) -> dict[int, PromptSource]:
@@ -114,27 +105,26 @@ def _check_sources(sources: object) -> dict[int, PromptSource]:
     return by_marker
 
 
-def _code_regions(text: str) -> list[tuple[int, int]]:
-    """Half-open spans of inline code and fenced code, found CommonMark-style."""
+def _backtick_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Half-open spans of inline code within the block ``text[start:end]``."""
     regions: list[tuple[int, int]] = []
-    length = len(text)
-    index = 0
-    while index < length:
+    index = start
+    while index < end:
         if text[index] != "`":
             index += 1
             continue
         run_end = index
-        while run_end < length and text[run_end] == "`":
+        while run_end < end and text[run_end] == "`":
             run_end += 1
         run_length = run_end - index
         closing_end = -1
         cursor = run_end
-        while cursor < length:
+        while cursor < end:
             if text[cursor] != "`":
                 cursor += 1
                 continue
             candidate_end = cursor
-            while candidate_end < length and text[candidate_end] == "`":
+            while candidate_end < end and text[candidate_end] == "`":
                 candidate_end += 1
             if candidate_end - cursor == run_length:
                 closing_end = candidate_end
@@ -148,43 +138,126 @@ def _code_regions(text: str) -> list[tuple[int, int]]:
     return regions
 
 
+def _indent(line: str) -> int:
+    """The width of the leading whitespace, with tab stops every four columns."""
+    width = 0
+    for char in line:
+        if char == " ":
+            width += 1
+        elif char == "\t":
+            width += 4 - width % 4
+        else:
+            break
+    return width
+
+
+def _opening_fence(body: str) -> tuple[str, int, bool] | None:
+    """``(fence run, its column, inside a quote)`` if the line opens a fenced block."""
+    quote = _QUOTE.match(body)
+    at = quote.end() if quote else 0
+    item = _LIST_ITEM.match(body, at)
+    at = item.end() if item else at
+    while at < len(body) and body[at] in " \t":
+        at += 1
+    found = _FENCE.match(body, at)
+    # a backtick fence may not have a backtick after it: that line is inline code
+    if not found or (found[1][0] == "`" and "`" in found[2]):
+        return None
+    return found[1], at, quote is not None
+
+
+def _closes_fence(body: str, marks: str, column: int, quoted: bool) -> bool:
+    quote = _QUOTE.match(body) if quoted else None
+    at = quote.end() if quote else 0
+    while at < len(body) and body[at] in " \t":
+        at += 1
+    rest = body[at:].rstrip(" \t")
+    return at <= column + 3 and len(rest) >= len(marks) and set(rest) == {marks[0]}
+
+
+def _code_regions(text: str) -> list[tuple[int, int]]:
+    """Half-open spans of inline, fenced and indented code, in order (see the module text)."""
+    regions: list[tuple[int, int]] = []
+    fence: tuple[str, int, bool] | None = None
+    fence_start = fence_end = 0
+    prose_start: int | None = None  # start of the block being searched for inline code
+    can_indent = True  # an indented line here starts or continues indented code
+    in_list = False
+
+    def end_prose(end: int) -> None:
+        nonlocal prose_start
+        if prose_start is not None:
+            regions.extend(_backtick_spans(text, prose_start, end))
+            prose_start = None
+
+    for line in _LINE.finditer(text):
+        body = line[0].rstrip("\r\n")
+        start = line.start()
+        end = start + len(body)  # a region never includes the final line break
+        if fence is not None:
+            marks, column, quoted = fence
+            if not quoted or _QUOTE.match(body):
+                fence_end = end
+                if _closes_fence(body, marks, column, quoted):
+                    regions.append((fence_start, fence_end))
+                    fence = None
+                    can_indent = True
+                continue
+            # the quote ended, and the fence with it: this line is read normally
+            regions.append((fence_start, fence_end))
+            fence = None
+            can_indent = False
+        if body.strip(" \t") == "":
+            end_prose(start)
+            can_indent = True
+            continue
+        width = _indent(body)
+        if width >= 4 and can_indent and not in_list:
+            end_prose(start)
+            regions.append((start, end))
+            continue
+        opened = _opening_fence(body)
+        if opened:
+            end_prose(start)
+            fence = opened
+            fence_start, fence_end = start, end
+            if _LIST_ITEM.match(body):
+                in_list = True
+            elif width == 0:
+                in_list = False
+            continue
+        item = _LIST_ITEM.match(body)
+        if item:
+            in_list = True
+        elif width == 0 and can_indent:
+            in_list = False
+        if _HEADING.match(body):
+            # a heading is a block of its own: its backticks pair only with each other
+            end_prose(start)
+            regions.extend(_backtick_spans(text, start, end))
+            can_indent = True
+            continue
+        if item:
+            end_prose(start)
+        if prose_start is None:
+            prose_start = start
+        can_indent = False
+    if fence is not None:
+        regions.append((fence_start, len(text)))
+    else:
+        end_prose(len(text))
+    return regions
+
+
 def _inside(position: int, starts: list[int], regions: list[tuple[int, int]]) -> bool:
     slot = bisect.bisect_right(starts, position) - 1
     return slot >= 0 and position < regions[slot][1]
 
 
-def _group_deletion(text: str, group_start: int, group_end: int) -> tuple[int, int]:
-    """The half-open span to delete for one removed marker group."""
-    pre_start = group_start
-    while pre_start > 0 and text[pre_start - 1] in _HORIZONTAL_SPACE:
-        pre_start -= 1
-    at_line_start = pre_start == 0 or text[pre_start - 1] in _LINE_BREAKS
-    has_text_before = not at_line_start
-    has_pre_space = pre_start < group_start
-    post = text[group_end] if group_end < len(text) else None
-
-    # The space before the group goes only where closing text follows; anywhere else
-    # (a letter, an opening bracket or quote, emphasis marks) it stays, so no word is glued
-    # to its neighbour and nothing that opens a construct loses its separator.
-    remove_pre = False
-    extend_post = False
-    if (
-        post is None
-        or post in _LINE_BREAKS
-        or post in _CLOSERS
-        or _closes_emphasis(text, group_end)
-    ):
-        remove_pre = has_text_before
-    elif post in _HORIZONTAL_SPACE:
-        remove_pre = has_text_before
-        extend_post = at_line_start
-
-    delete_start = pre_start if (remove_pre and has_pre_space) else group_start
-    delete_end = group_end
-    if extend_post:
-        while delete_end < len(text) and text[delete_end] in _HORIZONTAL_SPACE:
-            delete_end += 1
-    return delete_start, delete_end
+def _is_valid(raw: str, by_marker: dict[int, PromptSource]) -> bool:
+    """The digits of a marker: no leading zero, and the number of a rendered source."""
+    number = int(raw)
+    return raw == str(number) and number in by_marker
 
 
 def resolve_citations(answer: str, sources: Sequence[PromptSource]) -> CitationResult:
@@ -198,17 +271,14 @@ def resolve_citations(answer: str, sources: Sequence[PromptSource]) -> CitationR
 
     citations: list[Citation] = []
     seen_markers: set[int] = set()
-    # Invalid marker groups as [start, end): consecutive invalid markers, optionally
-    # separated by spaces or tabs only.
-    groups: list[list[int]] = []
-    invalid_count = 0
+    invalid_spans: list[tuple[int, int]] = []
 
     for match in _MARKER.finditer(answer):
         if _inside(match.start(), starts, regions):
             continue
         raw = match.group(1)
         number = int(raw)
-        if raw == str(number) and number in by_marker:
+        if _is_valid(raw, by_marker):
             if number not in seen_markers:
                 seen_markers.add(number)
                 citations.append(
@@ -219,30 +289,20 @@ def resolve_citations(answer: str, sources: Sequence[PromptSource]) -> CitationR
                     )
                 )
             continue
-        invalid_count += 1
-        if (
-            groups
-            and answer[groups[-1][1] : match.start()].strip(_HORIZONTAL_SPACE) == ""
-        ):
-            groups[-1][1] = match.end()
-        else:
-            groups.append([match.start(), match.end()])
+        invalid_spans.append(match.span())
 
-    if not groups:
-        return CitationResult(
-            text=answer, citations=tuple(citations), invalid_marker_count=invalid_count
-        )
-
-    pieces: list[str] = []
+    # The answer without its invalid markers outside code: inspected, never returned. Valid
+    # markers and all code stay in it, so it is blank only for a marker-only answer.
+    rest: list[str] = []
     cursor = 0
-    for group_start, group_end in groups:
-        delete_start, delete_end = _group_deletion(answer, group_start, group_end)
-        delete_start = max(delete_start, cursor)
-        pieces.append(answer[cursor:delete_start])
-        cursor = delete_end
-    pieces.append(answer[cursor:])
+    for start, end in invalid_spans:
+        rest.append(answer[cursor:start])
+        cursor = end
+    rest.append(answer[cursor:])
+
     return CitationResult(
-        text="".join(pieces),
+        text=answer,
         citations=tuple(citations),
-        invalid_marker_count=invalid_count,
+        invalid_marker_count=len(invalid_spans),
+        only_invalid_markers=bool(invalid_spans) and not "".join(rest).strip(),
     )
