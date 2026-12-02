@@ -352,6 +352,9 @@ class RunDriver:
             _reconcile_request_state(request, state.outcome or {})
             rows = db.execute(select(ChatRequestAttempt).where(ChatRequestAttempt.request_id == request.id)
                               .order_by(ChatRequestAttempt.attempt_number)).scalars().all()
+            if any(row.purpose != "generation" for row in rows):
+                # provider invocations are matched to started attempts by position: another purpose shifts the match
+                raise ReconciliationError("non_generation_attempt")
             message = citations = None
             if request.assistant_message_id is not None:
                 message = db.execute(select(Message.content).where(

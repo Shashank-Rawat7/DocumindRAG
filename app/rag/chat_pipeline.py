@@ -28,6 +28,9 @@ R4  Finalize: ``fail_request`` with the terminal attempt's own error code (``lea
       already finalized by another  -> the stored state (REPLAY_FAILED / REPLAY_SUCCEEDED)
       an attempt is running again   -> IN_PROGRESS_ELSEWHERE
 
+Only generation attempts are "terminal-started" (R5.2): a rewrite attempt counts as running,
+but whatever status it settles in, it never finalizes the request.
+
 State S5 (the request is in_progress and the terminal attempt is ``uncertain`` with
 ``lease_expired``) is the one intermediate state this protocol creates: it exists between R2
 committing and R4 committing. A crash there is harmless, because every later entry runs R1-R4
@@ -153,7 +156,7 @@ class AttemptSummary:
     running: bool  # any attempt of the request is running
     terminal: (
         TerminalAttempt | None
-    )  # the lowest-numbered terminal-started attempt, if any
+    )  # the lowest-numbered terminal-started generation attempt, if any
 
 
 def _check_id(name: str, value: object) -> None:
@@ -167,7 +170,7 @@ def read_attempt_summary(db: Session, request_id: int) -> AttemptSummary:
     attempt = ChatRequestAttempt
     with db.begin():
         history = db.execute(
-            select(attempt.id, attempt.status, attempt.error_code)
+            select(attempt.id, attempt.status, attempt.error_code, attempt.purpose)
             .where(attempt.request_id == request_id)
             .order_by(attempt.attempt_number)
         ).all()
@@ -176,7 +179,7 @@ def read_attempt_summary(db: Session, request_id: int) -> AttemptSummary:
         (
             TerminalAttempt(row.id, row.status, row.error_code)
             for row in history
-            if row.status in TERMINAL_STARTED_STATUSES
+            if row.purpose == "generation" and row.status in TERMINAL_STARTED_STATUSES
         ),
         None,
     )

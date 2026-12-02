@@ -29,6 +29,7 @@ from app.rag.chat_attempt_start import AttemptStartOutcome, start_attempt
 from app.rag.chat_idempotency import ChatIdempotencyError
 from app.rag.chat_quota_usage import get_daily_usage
 from app.rag.chat_request_finalization import (
+    FailAfterGenerationOutcome,
     FailOutcome,
     FailResult,
     FinalizationArgumentError,
@@ -36,6 +37,7 @@ from app.rag.chat_request_finalization import (
     RejectOutcome,
     RequestResult,
     fail_request,
+    fail_request_after_generation,
     get_request_result,
     publish_success,
     reject_and_fail_request,
@@ -835,6 +837,25 @@ def test_attempt_request_owner_mismatches_are_not_found_and_change_nothing(
     )  # the correct triple still works
     assert request_row(other_rid).status == "in_progress"
     assert attempt_row(other_aid).status == "running"
+
+
+def test_a_rewrite_attempt_cannot_finalize_a_generation_response(owner):
+    rid = make_request(owner)
+    aid = execute(
+        "INSERT INTO chat_request_attempts (request_id, attempt_number, status,"
+        " lease_expires_at, reserved_tokens, llm_started_at, purpose)"
+        " VALUES (:r, 1, 'running', clock_timestamp() + interval '10 minutes', 500,"
+        " clock_timestamp(), 'rewrite') RETURNING id",
+        r=rid,
+    ).scalar_one()
+    before = snapshot()
+    assert publish(owner, rid, aid).outcome is P.REQUEST_NOT_FOUND
+    assert reject(owner, rid, aid).outcome is R.REQUEST_NOT_FOUND
+    assert (
+        call(fail_request_after_generation, owner, rid, aid, CODE).outcome
+        is FailAfterGenerationOutcome.REQUEST_NOT_FOUND
+    )
+    assert snapshot() == before  # request still in progress, attempt still running
 
 
 def test_a_second_request_of_the_owner_is_not_touched(owner):

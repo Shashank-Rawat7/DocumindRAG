@@ -376,16 +376,76 @@ def failed_checks(report, scenario: str) -> list[str]:
     ]
 
 
+# ------------------------------------------------------------------------------ attempt purpose
+
+
+class _CountingDb:
+    """Answers the one column query without a database."""
+
+    def __init__(self, count: int) -> None:
+        self.count, self.statements = count, []
+
+    def execute(self, statement: Any) -> Any:
+        self.statements.append(str(statement))
+        return self
+
+    def scalar_one(self) -> int:
+        return self.count
+
+
+class TestAttemptPurpose:
+    def test_the_purpose_column_is_required(self):
+        db = _CountingDb(0)
+        check = cli.check_attempt_purpose_column(db)
+        assert (check.name, check.ok, check.required) == (
+            "attempt_purpose_column",
+            False,
+            True,
+        )
+        assert "incompatible schema" in check.detail
+        (statement,) = db.statements
+        assert "information_schema.columns" in statement
+        assert "'chat_request_attempts'" in statement and "'purpose'" in statement
+
+    def test_a_present_purpose_column_passes(self):
+        check = cli.check_attempt_purpose_column(_CountingDb(1))
+        assert check.ok and check.detail == ""
+
+    def test_generation_attempts_pass(self):
+        check = cli.check_attempt_purposes([{"purpose": "generation"}] * 2)
+        assert (check.name, check.ok, check.required) == (
+            "attempt_purpose_generation",
+            True,
+            True,
+        )
+
+    @pytest.mark.parametrize(
+        "attempts",
+        [
+            [],
+            [{}],
+            [{"purpose": None}],
+            [{"purpose": "rewrite"}],
+            [{"purpose": "Generation"}],
+            [{"purpose": "rewrite"}, {"purpose": "generation"}],
+        ],
+        ids=["none", "missing", "null", "rewrite", "wrong_case", "mixed"],
+    )
+    def test_anything_else_fails(self, attempts):
+        assert not cli.check_attempt_purposes(attempts).ok
+
+
 # ------------------------------------------------------------------------------ the contract
 
 
 class TestContract:
     def test_the_approved_values_are_pinned(self):
         c = DEFAULT_CONTRACT
+        assert cli.SCHEMA_VERSION == 2
         assert (c.database, c.port, c.migration_head) == (
             "documind_c97_smoke",
             5434,
-            "a7d3e5f10c48",
+            "d5b9e2a71c64",
         )
         assert (
             c.embedding_id
@@ -863,6 +923,7 @@ class TestLiveSuccess:
 
     def test_s1_evidence(self, h):
         _, report, _, _ = h.run("--execute-live")
+        assert report["schema_version"] == 2
         s1 = report["scenarios"]["S1"]
         http = s1["provider_call"]["http"]
         assert (http["status_code"], http["choices_count"], http["finish_reason"]) == (
@@ -888,6 +949,7 @@ class TestLiveSuccess:
             attempt["completion_tokens"],
             attempt["charged_tokens"],
         ) == ("succeeded", 700, 60, 760)
+        assert attempt["purpose"] == "generation"
         assert s1["evidence"]["answer"] == ANSWER
         assert [
             (c["ordinal"], c["marker"], c["chunk_id"])
@@ -1258,6 +1320,21 @@ class TestInvariantsAreEnforced:
         assert "single_attempt_succeeded" in self.verify(
             done, lambda e: e["attempts"][0].update(status="uncertain")
         )
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda e: e["attempts"][0].update(purpose="rewrite"),
+            lambda e: e["attempts"][0].pop("purpose"),
+        ],
+        ids=["rewrite", "missing"],
+    )
+    def test_an_attempt_that_is_not_generation(self, done, change):
+        assert self.verify(done, change) == {"attempt_purpose_generation"}
+
+    def test_a_stored_rewrite_attempt_fails_s1(self, done):
+        execute("UPDATE chat_request_attempts SET purpose = 'rewrite'")
+        assert "attempt_purpose_generation" in self.verify(done)
 
     @pytest.mark.parametrize(
         "change",

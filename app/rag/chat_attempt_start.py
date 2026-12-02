@@ -31,8 +31,15 @@ Outcomes (nothing is written for any outcome except STARTED):
     REQUEST_NOT_IN_PROGRESS  the request already succeeded or failed
     ATTEMPT_ALREADY_RUNNING  a running attempt exists (live or expired): no takeover here
     GENERATION_ALREADY_ATTEMPTED  the request already has a succeeded, failed_with_usage,
-                           uncertain or rejected attempt (the 429 retry is unaffected)
-    RETRY_LIMIT_REACHED    the request already has two rate_limited attempts (one 429 retry)
+                           uncertain or rejected generation attempt (the 429 retry is
+                           unaffected)
+    RETRY_LIMIT_REACHED    the request already has two rate_limited generation attempts
+                           (one 429 retry)
+
+Purposes. An attempt is a generation or a rewrite attempt (``purpose``). ``start_attempt``
+creates generation attempts only. The paid-attempt guard and the 429 cap count generation
+attempts only; the running check and the daily usage cover every purpose. Attempt numbers are
+shared across purposes.
 
 Admission guard (C9.5a). No second non-429 generation attempt is admitted for a request; the
 explicitly permitted 429 retry remains available. Once an attempt ended ``succeeded``,
@@ -134,6 +141,91 @@ def _check_int(
         )
 
 
+def _lock_owner_and_request(db: Session, owner_id: int, request_id: int):
+    """Lock the owner row, then the request row, and return the request status.
+
+    Must run inside the caller's transaction. None means there is no such owner, or no such
+    request of this owner.
+    """
+    # 1. Serialize this owner's reservations. No such user means no such request.
+    # (Plain SQL: the User ORM class would drag every model it relates to into mapper
+    # configuration.)
+    locked_owner = db.execute(
+        text("SELECT id FROM users WHERE id = :owner_id FOR UPDATE"),
+        {"owner_id": owner_id},
+    ).scalar_one_or_none()
+    if locked_owner is None:
+        return None
+    # 2. The request must be this owner's; its status is returned under the row lock.
+    return db.execute(
+        select(ChatRequest.status)
+        .where(ChatRequest.id == request_id, ChatRequest.owner_id == owner_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+
+def _daily_usage_for_admission(db: Session, owner_id: int) -> int:
+    """Usage for the current UTC day (database clock), including live unstarted holds.
+
+    Covers attempts of both purposes. Must run inside the caller's transaction, after the
+    owner row is locked.
+    """
+    attempt = ChatRequestAttempt
+    now = db.execute(select(func.clock_timestamp())).scalar_one()
+    day_start, day_end = utc_day_bounds(now.astimezone(UTC).date())
+    in_day = (attempt.llm_started_at >= day_start) & (attempt.llm_started_at < day_end)
+    is_running = attempt.status == "running"
+    live_unstarted = (
+        is_running
+        & attempt.llm_started_at.is_(None)
+        & (attempt.lease_expires_at > func.clock_timestamp())
+    )
+    return int(
+        db.execute(
+            select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (~is_running & in_day, attempt.charged_tokens),
+                            (is_running & in_day, attempt.reserved_tokens),
+                            (live_unstarted, attempt.reserved_tokens),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                )
+            )
+            .select_from(attempt)
+            .join(ChatRequest, ChatRequest.id == attempt.request_id)
+            .where(ChatRequest.owner_id == owner_id)
+        ).scalar_one()
+    )
+
+
+def _insert_running_attempt(
+    db: Session,
+    request_id: int,
+    attempt_number: int,
+    purpose: str,
+    reserved_tokens: int,
+    lease_seconds: int,
+) -> int:
+    """Insert one running, not-yet-started attempt and return its id."""
+    attempt = ChatRequestAttempt
+    return db.execute(
+        insert(attempt)
+        .values(
+            request_id=request_id,
+            attempt_number=attempt_number,
+            purpose=purpose,
+            status="running",
+            lease_expires_at=func.clock_timestamp() + timedelta(seconds=lease_seconds),
+            reserved_tokens=reserved_tokens,
+        )
+        .returning(attempt.id)
+    ).scalar_one()
+
+
 def start_attempt(
     db: Session,
     owner_id: int,
@@ -151,22 +243,8 @@ def start_attempt(
 
     attempt = ChatRequestAttempt
     with db.begin():
-        # 1. Serialize this owner's reservations. No such user means no such request.
-        # (Plain SQL: the User ORM class would drag every model it relates to into mapper
-        # configuration.)
-        locked_owner = db.execute(
-            text("SELECT id FROM users WHERE id = :owner_id FOR UPDATE"),
-            {"owner_id": owner_id},
-        ).scalar_one_or_none()
-        if locked_owner is None:
-            return AttemptStartResult(AttemptStartOutcome.REQUEST_NOT_FOUND)
-
-        # 2. The request must be this owner's and still in progress.
-        request_status = db.execute(
-            select(ChatRequest.status)
-            .where(ChatRequest.id == request_id, ChatRequest.owner_id == owner_id)
-            .with_for_update()
-        ).scalar_one_or_none()
+        # 1-2. Owner lock, then the request, which must be this owner's and in progress.
+        request_status = _lock_owner_and_request(db, owner_id, request_id)
         if request_status is None:
             return AttemptStartResult(AttemptStartOutcome.REQUEST_NOT_FOUND)
         if request_status != "in_progress":
@@ -187,6 +265,7 @@ def start_attempt(
             select(attempt.id)
             .where(
                 attempt.request_id == request_id,
+                attempt.purpose == "generation",
                 attempt.status.in_(_NON_RETRYABLE_STARTED_STATUSES),
             )
             .limit(1)
@@ -198,43 +277,17 @@ def start_attempt(
         rate_limited = db.execute(
             select(func.count())
             .select_from(attempt)
-            .where(attempt.request_id == request_id, attempt.status == "rate_limited")
+            .where(
+                attempt.request_id == request_id,
+                attempt.purpose == "generation",
+                attempt.status == "rate_limited",
+            )
         ).scalar_one()
         if rate_limited >= _MAX_RATE_LIMITED_ATTEMPTS:
             return AttemptStartResult(AttemptStartOutcome.RETRY_LIMIT_REACHED)
 
         # 4. Usage for the current UTC day (database clock), including live unstarted holds.
-        now = db.execute(select(func.clock_timestamp())).scalar_one()
-        day_start, day_end = utc_day_bounds(now.astimezone(UTC).date())
-        in_day = (attempt.llm_started_at >= day_start) & (
-            attempt.llm_started_at < day_end
-        )
-        is_running = attempt.status == "running"
-        live_unstarted = (
-            is_running
-            & attempt.llm_started_at.is_(None)
-            & (attempt.lease_expires_at > func.clock_timestamp())
-        )
-        used = int(
-            db.execute(
-                select(
-                    func.coalesce(
-                        func.sum(
-                            case(
-                                (~is_running & in_day, attempt.charged_tokens),
-                                (is_running & in_day, attempt.reserved_tokens),
-                                (live_unstarted, attempt.reserved_tokens),
-                                else_=0,
-                            )
-                        ),
-                        0,
-                    )
-                )
-                .select_from(attempt)
-                .join(ChatRequest, ChatRequest.id == attempt.request_id)
-                .where(ChatRequest.owner_id == owner_id)
-            ).scalar_one()
-        )
+        used = _daily_usage_for_admission(db, owner_id)
         if used + reserved_tokens > daily_limit_tokens:
             return AttemptStartResult(
                 AttemptStartOutcome.QUOTA_EXCEEDED, used_tokens=used
@@ -246,18 +299,14 @@ def start_attempt(
                 attempt.request_id == request_id
             )
         ).scalar_one()
-        attempt_id = db.execute(
-            insert(attempt)
-            .values(
-                request_id=request_id,
-                attempt_number=attempt_number,
-                status="running",
-                lease_expires_at=func.clock_timestamp()
-                + timedelta(seconds=lease_seconds),
-                reserved_tokens=reserved_tokens,
-            )
-            .returning(attempt.id)
-        ).scalar_one()
+        attempt_id = _insert_running_attempt(
+            db,
+            request_id,
+            attempt_number,
+            "generation",
+            reserved_tokens,
+            lease_seconds,
+        )
         return AttemptStartResult(
             AttemptStartOutcome.STARTED,
             attempt_id=attempt_id,

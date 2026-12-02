@@ -80,6 +80,7 @@ def add_attempt(
     charged=None,
     lease_delta=timedelta(hours=1),
     usage=None,
+    purpose="generation",
 ):
     """Insert one attempt that satisfies every CHECK. started: 'now', None or a datetime.
 
@@ -91,8 +92,8 @@ def add_attempt(
     execute(
         "INSERT INTO chat_request_attempts (request_id, attempt_number, status,"
         " lease_expires_at, reserved_tokens, charged_tokens, error_code, llm_started_at,"
-        " finished_at, prompt_tokens, completion_tokens)"
-        " VALUES (:r, :n, :s, :lease, :res, :ch, :err, :st, :fin, :pt, :ct)",
+        " finished_at, prompt_tokens, completion_tokens, purpose)"
+        " VALUES (:r, :n, :s, :lease, :res, :ch, :err, :st, :fin, :pt, :ct, :purpose)",
         r=request_id,
         n=number,
         s=status,
@@ -104,6 +105,7 @@ def add_attempt(
         fin=None if running else datetime.now(UTC),
         pt=None if usage is None else usage[0],
         ct=None if usage is None else usage[1],
+        purpose=purpose,
     )
 
 
@@ -328,6 +330,17 @@ def test_only_rate_limited_attempts_count_towards_the_cap(owner):
     assert start(owner, rid).outcome is AttemptStartOutcome.STARTED
 
 
+def test_a_rewrite_429_does_not_count_towards_the_generation_cap(owner):
+    # One generation 429 plus one rewrite 429: if the rewrite row counted, the cap (2) would
+    # be reached and admission refused.
+    rid = make_request(owner)
+    add_attempt(rid, "rate_limited", number=1, charged=0)
+    add_attempt(rid, "rate_limited", number=2, charged=0, purpose="rewrite")
+    result = start(owner, rid)
+    assert result.outcome is AttemptStartOutcome.STARTED
+    assert result.attempt_number == 3
+
+
 def test_a_rejected_attempt_blocks_admission_and_is_not_a_429(owner):
     # Seeded directly: in production a rejection also fails its request (C9.4a). A rejected
     # attempt is not a 429 (the cap is not what answers), and it is a started attempt, so
@@ -497,6 +510,15 @@ def test_a_paid_attempt_after_a_429_still_blocks(owner, status):
     before = attempt_rows()
     assert start(owner, rid).outcome is AttemptStartOutcome.GENERATION_ALREADY_ATTEMPTED
     assert attempt_rows() == before
+
+
+def test_a_paid_rewrite_attempt_does_not_block_generation_but_its_tokens_are_counted(owner):
+    rid = make_request(owner)
+    add_attempt(rid, "uncertain", reserved=10, charged=10, purpose="rewrite")
+    result = start(owner, rid)
+    assert result.outcome is AttemptStartOutcome.STARTED
+    assert result.attempt_number == 2  # attempt numbers are shared across purposes
+    assert result.used_tokens == 10  # the daily ledger counts both purposes
 
 
 @pytest.mark.parametrize("status", ["failed_before_call", "abandoned"])

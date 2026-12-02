@@ -45,6 +45,7 @@ MIGRATION_6 = "4a06e23062ae"   # conversations, messages
 MIGRATION_7 = "e9749572298d"   # chat_requests, chat_request_attempts
 MIGRATION_8 = "c4f1a7d92b60"   # attempt status 'rejected' (three CHECKs)
 MIGRATION_9 = "a7d3e5f10c48"   # message_citations
+MIGRATION_10 = "d5b9e2a71c64"  # attempt purpose (generation / rewrite)
 CITATION_TABLE = "message_citations"
 
 CHAT_TABLES_6 = ["conversations", "messages"]
@@ -153,6 +154,12 @@ REJECTED_ATTEMPT_SQL = text(
     "INSERT INTO chat_request_attempts (request_id, attempt_number, status, reserved_tokens, "
     "charged_tokens, llm_started_at, finished_at, error_code) "
     "VALUES (:r, 2, 'rejected', 100, 0, now(), now(), 'provider_rejected')")
+
+
+REWRITE_ATTEMPT_SQL = text(
+    "INSERT INTO chat_request_attempts (request_id, attempt_number, status, reserved_tokens, "
+    "charged_tokens, llm_started_at, finished_at, purpose) "
+    "VALUES (:r, 3, 'succeeded', 100, 100, now(), now(), 'rewrite')")
 
 
 @pytest.fixture(scope="module")
@@ -522,7 +529,53 @@ def test_c7_round_trip_drops_only_chat_data_and_keeps_c1_data_and_pgvector(migra
     assert current_revision(engine) == MIGRATION_9
     assert row_count(engine, CITATION_TABLE) == 0
 
-    # 4. Downgrade #9, #8 and #7: request and attempt data is LOST (by design); chat 6 data survives.
+    # 3f. Migration #10 adds the attempt purpose: existing rows become 'generation', one
+    #     CHECK and one index appear, and no other object changes.
+    run_alembic("upgrade", MIGRATION_10)
+    assert current_revision(engine) == MIGRATION_10
+    assert_chat_requests_seeded(engine, requests, chat)
+    with engine.connect() as conn:
+        assert conn.execute(text(
+            "SELECT DISTINCT purpose FROM chat_request_attempts")).scalars().all() == [
+            "generation"]
+    snapshot_10 = schema_snapshot(engine, ALL_CHAT_TABLES)
+    attempts_7 = snapshot_7["chat_request_attempts"]
+    attempts_10 = snapshot_10["chat_request_attempts"]
+    assert set(attempts_10["checks"]) - set(attempts_7["checks"]) == {
+        "ck_chat_request_attempts_purpose_valid"}
+    assert {i[0] for i in attempts_10["indexes"]} - {i[0] for i in attempts_7["indexes"]} == {
+        "uq_chat_request_attempts_one_rewrite"}
+    indexes_10 = {name: where for name, _, _, where in attempts_10["indexes"]}
+    assert "'generation'" in indexes_10["uq_chat_request_attempts_one_succeeded"]
+    for key in ("primary_key", "uniques", "foreign_keys"):
+        assert attempts_10[key] == attempts_7[key]
+    assert {t: s for t, s in snapshot_10.items() if t != "chat_request_attempts"} == {
+        t: s for t, s in snapshot_7.items() if t != "chat_request_attempts"}
+
+    # 3g. Downgrade #10 refuses while a rewrite attempt exists and changes nothing.
+    with engine.begin() as conn:
+        conn.execute(REWRITE_ATTEMPT_SQL, {"r": requests["done"]})  # next to its success
+    code, output = run_alembic_expecting_failure("downgrade", MIGRATION_9)
+    assert code != 0
+    assert "cannot downgrade" in output and "'rewrite'" in output
+    assert current_revision(engine) == MIGRATION_10
+    assert row_count(engine, "chat_request_attempts") == 4
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM chat_request_attempts WHERE purpose = 'rewrite'"))
+
+    # 3h. Without rewrite rows, downgrade #10 restores #9 exactly; then upgrade again.
+    run_alembic("downgrade", MIGRATION_9)
+    assert current_revision(engine) == MIGRATION_9
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_7
+    assert "purpose" not in {
+        c["name"] for c in inspect(engine).get_columns("chat_request_attempts")}
+    assert_chat_requests_seeded(engine, requests, chat)
+    run_alembic("upgrade", MIGRATION_10)
+    assert current_revision(engine) == MIGRATION_10
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10
+
+    # 4. Downgrade #10, #9, #8 and #7: request and attempt data is LOST (by design); chat 6 data survives.
     run_alembic("downgrade", MIGRATION_6)
     assert current_revision(engine) == MIGRATION_6
     assert CITATION_TABLE not in table_names(engine)
@@ -549,12 +602,12 @@ def test_c7_round_trip_drops_only_chat_data_and_keeps_c1_data_and_pgvector(migra
 
     # 6. Re-upgrade to head: all four tables return EMPTY, identical in structure.
     run_alembic("upgrade", "head")
-    assert current_revision(engine) == MIGRATION_9
+    assert current_revision(engine) == MIGRATION_10
     assert set(ALL_CHAT_TABLES) <= table_names(engine)
     assert CITATION_TABLE in table_names(engine)
     for table in [*ALL_CHAT_TABLES, CITATION_TABLE]:
         assert row_count(engine, table) == 0, table               # nothing came back
-    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_7  # names, FKs, indexes unchanged
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10  # names, FKs, indexes
     assert_c1_data_intact(engine, c1, installed_version)
 
     # 7. The re-created constraints still bite: a terminal attempt with a NULL charge fails

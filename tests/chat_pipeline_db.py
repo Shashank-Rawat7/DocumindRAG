@@ -60,6 +60,7 @@ def add_attempt(
     lease_delta=timedelta(hours=1),
     usage=None,
     error_code="code",
+    purpose="generation",
 ):
     """Insert one attempt that satisfies every CHECK. started: 'now', None or a datetime."""
     running = status == "running"
@@ -68,8 +69,8 @@ def add_attempt(
     execute(
         "INSERT INTO chat_request_attempts (request_id, attempt_number, status,"
         " lease_expires_at, reserved_tokens, charged_tokens, error_code, llm_started_at,"
-        " finished_at, prompt_tokens, completion_tokens)"
-        " VALUES (:r, :n, :s, :lease, :res, :ch, :err, :st, :fin, :pt, :ct)",
+        " finished_at, prompt_tokens, completion_tokens, purpose)"
+        " VALUES (:r, :n, :s, :lease, :res, :ch, :err, :st, :fin, :pt, :ct, :purpose)",
         r=request_id,
         n=number,
         s=status,
@@ -81,6 +82,7 @@ def add_attempt(
         fin=None if running else datetime.now(UTC),
         pt=None if usage is None else usage[0],
         ct=None if usage is None else usage[1],
+        purpose=purpose,
     )
 
 

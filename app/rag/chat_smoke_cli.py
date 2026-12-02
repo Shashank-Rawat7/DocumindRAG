@@ -114,7 +114,9 @@ EXIT_UNCERTAIN = 3
 PRODUCTION_DATABASE = "documind_db"
 ALLOWED_HOSTS = ("localhost", "127.0.0.1")
 OPERATION = "chat.smoke.ask"  # request-hash operation name; C10 chooses its own
-SCHEMA_VERSION = 1
+# Report shape. 2: attempt evidence carries "purpose"; S0 adds the attempt_purpose_column
+# check and S1 the attempt_purpose_generation check.
+SCHEMA_VERSION = 2
 
 APPROVED_QUESTION = (
     "In a Kubernetes deployment of a FastAPI application, where should replication be managed, "
@@ -133,7 +135,7 @@ class SmokeContract:
 
     database: str = "documind_c97_smoke"
     port: int = 5434
-    migration_head: str = "a7d3e5f10c48"
+    migration_head: str = "d5b9e2a71c64"
     embedding_id: str = (
         "intfloat/multilingual-e5-small@614241f622f53c4eeff9890bdc4f31cfecc418b3"
     )
@@ -562,6 +564,33 @@ def _read_only(db: Session) -> None:
     db.execute(text("SET TRANSACTION READ ONLY"))
 
 
+def check_attempt_purpose_column(db: Session) -> Check:
+    """The attempt table must have ``purpose``: the pipeline and S1 read it."""
+    columns = db.execute(
+        text(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema()"
+            " AND table_name = 'chat_request_attempts' AND column_name = 'purpose'"
+        )
+    ).scalar_one()
+    return Check(
+        "attempt_purpose_column",
+        columns == 1,
+        ""
+        if columns == 1
+        else "incompatible schema: chat_request_attempts.purpose is missing",
+    )
+
+
+def check_attempt_purposes(attempts: list[dict[str, Any]]) -> Check:
+    """S1 may hold generation attempts only; a missing purpose is not assumed to be one."""
+    purposes = [str(a.get("purpose")) for a in attempts]
+    return Check(
+        "attempt_purpose_generation",
+        bool(purposes) and all(p == "generation" for p in purposes),
+        f"purposes: {', '.join(purposes) or 'no attempt'}",
+    )
+
+
 def read_database_facts(
     db: Session, contract: SmokeContract
 ) -> tuple[list[Check], dict[str, Any]]:
@@ -598,6 +627,7 @@ def read_database_facts(
             f"expected {contract.migration_head}, found {revisions if len(revisions) != 1 else revisions[0]}",
         )
     )
+    checks.append(check_attempt_purpose_column(db))
 
     wanted = [contract.s1_owner_id, contract.s3_owner_id]
     present = {
@@ -936,7 +966,7 @@ def request_evidence(deps: Deps, runtime: Runtime, request_id: int) -> dict[str,
         attempts = _rows(
             db,
             "SELECT id, attempt_number, status, reserved_tokens, prompt_tokens, completion_tokens,"
-            " charged_tokens, error_code, llm_started_at, finished_at"
+            " charged_tokens, error_code, llm_started_at, finished_at, purpose"
             " FROM chat_request_attempts WHERE request_id = :r ORDER BY attempt_number",
             r=request_id,
         )
@@ -965,6 +995,7 @@ def request_evidence(deps: Deps, runtime: Runtime, request_id: int) -> dict[str,
                     "error_code": a[7],
                     "llm_started_at": a[8],
                     "finished_at": a[9],
+                    "purpose": a[10],
                 }
                 for a in attempts
             ],
@@ -1107,6 +1138,7 @@ def verify_s1(
             f"{len(attempts)} attempt(s)",
         )
     )
+    add(check_attempt_purposes(attempts))
     add(
         Check(
             "exactly_one_provider_call",

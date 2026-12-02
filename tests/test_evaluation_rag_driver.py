@@ -5,9 +5,11 @@ embedder: no network, no Groq client, never ``documind_db``.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -29,6 +31,7 @@ from app.rag.evaluation.rag_driver import (
     AbstentionAnnotation,
     DriverError,
     EvalQuestion,
+    ReconciliationError,
     RunDriver,
     idempotency_key,
 )
@@ -333,6 +336,82 @@ def test_attempt_that_disagrees_with_the_journal_is_unreconciled(tmp_path, world
     again, _ = make_driver(tmp_path, world, [])
     result = again.run([question()])
     assert result.unreconciled == {"q1": "schema_call_attempt_mismatch"}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE chat_request_attempts SET purpose = 'rewrite'",
+        ("INSERT INTO chat_request_attempts (request_id, attempt_number, purpose, status, reserved_tokens,"
+         " prompt_tokens, completion_tokens, charged_tokens, llm_started_at, finished_at)"
+         " SELECT request_id, 2, 'rewrite', status, reserved_tokens, prompt_tokens, completion_tokens,"
+         " charged_tokens, llm_started_at, finished_at FROM chat_request_attempts"),
+    ],
+    ids=["only_a_rewrite", "generation_and_rewrite"],
+)
+def test_a_stored_rewrite_attempt_is_unreconciled_and_stops_the_run(tmp_path, world, statement):
+    driver, _ = make_driver(tmp_path, world, [completed("a [1]", USAGE)])
+    driver.run([question()])
+    driver.close()
+    execute(statement)
+    again, inner = make_driver(tmp_path, world, [])
+    result = again.run([question("q1"), question("q2")])
+    assert result.questions == () and result.unreconciled == {"q1": "non_generation_attempt"}
+    assert result.stop_reason == "unreconciled" and result.not_run == ("q2",) and inner.calls == []
+
+
+class _StubSession:
+    """The two reads ``_build_record`` makes for a failed request, without a database."""
+
+    def __init__(self, results):
+        self._results = results
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def begin(self):
+        return contextlib.nullcontext()
+
+    def get_bind(self):
+        return create_engine("postgresql://u:p@localhost:1/stub_test")  # lazy: nothing connects
+
+    def execute(self, statement):
+        return self._results.pop(0)
+
+
+@pytest.mark.parametrize(
+    ("purposes", "code"),
+    [
+        (("rewrite",), "non_generation_attempt"),
+        (("rewrite", "generation"), "non_generation_attempt"),
+        (("generation", "rewrite"), "non_generation_attempt"),
+        (("unknown",), "non_generation_attempt"),
+        ((None,), "non_generation_attempt"),
+        # generation rows get past the guard: the next check (an unfinished row) is the one that refuses
+        (("generation",), "attempt_still_running"),
+    ],
+    ids=["rewrite", "rewrite_first", "rewrite_last", "unknown", "null", "generation_passes_the_guard"],
+)
+def test_only_generation_attempts_reach_invocation_matching(tmp_path, monkeypatch, purposes, code):
+    request = SimpleNamespace(id=7, idempotency_key="k", status="failed", error_code="internal_error",
+                              assistant_message_id=None)
+    attempts = [SimpleNamespace(purpose=p, finished_at=None) for p in purposes]
+    results = [SimpleNamespace(scalar_one_or_none=lambda: request),
+               SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: attempts))]
+    driver = RunDriver(session_factory=lambda: _StubSession(results), owner_id=1, inner_provider=ScriptedProvider([]),
+                       embedder=FakeEmbedder(), settings=SETTINGS, evidence_dir=tmp_path / "e", run_id="r1",
+                       corpus_keys={}, annotate=annotate)
+    state = SimpleNamespace(finished=True, dangling=False, request_id=7, idempotency_key="k",
+                            outcome={"pipeline_outcome": "failed", "error_code": "internal_error", "request_id": 7})
+    monkeypatch.setattr(driver.journal.state, "question", lambda question_id: state, raising=False)
+    monkeypatch.setattr(driver, "_assemble", lambda *a: pytest.fail("matching must not be reached"))
+    with pytest.raises(ReconciliationError) as caught:
+        driver._build_record(question())
+    driver.close()
+    assert caught.value.code == code and results == []
 
 
 # ---------------------------------------------------------------- cap, refusals and early stop

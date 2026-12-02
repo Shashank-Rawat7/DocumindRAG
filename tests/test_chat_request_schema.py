@@ -37,6 +37,10 @@ MIGRATION_8_FILE = (
 )
 MIGRATION_8_REVISION = "c4f1a7d92b60"
 MIGRATION_9_REVISION = "a7d3e5f10c48"
+MIGRATION_10_FILE = (
+    PROJECT_ROOT / "migrations" / "versions" / "d5b9e2a71c64_add_attempt_purpose.py"
+)
+MIGRATION_10_REVISION = "d5b9e2a71c64"
 MIGRATION_8_CHANGED_CHECKS = {
     "ck_chat_request_attempts_status_valid",
     "ck_chat_request_attempts_llm_started_consistent",
@@ -59,7 +63,7 @@ REQUEST_NULLABLE = {
 ATTEMPT_COLUMNS = {
     "id", "request_id", "attempt_number", "status", "lease_expires_at", "reserved_tokens",
     "prompt_tokens", "completion_tokens", "charged_tokens", "error_code", "created_at",
-    "llm_started_at", "finished_at",
+    "llm_started_at", "finished_at", "purpose",
 }
 ATTEMPT_NULLABLE = {
     "lease_expires_at", "prompt_tokens", "completion_tokens", "charged_tokens", "error_code",
@@ -84,6 +88,7 @@ EXPECTED_ATTEMPT_CHECKS = {
     "ck_chat_request_attempts_llm_started_consistent",
     "ck_chat_request_attempts_charged_tokens_null_iff_running",
     "ck_chat_request_attempts_charge_consistent",
+    "ck_chat_request_attempts_purpose_valid",
 }
 CHARGE = "ck_chat_request_attempts_charge_consistent"
 NULL_IFF_RUNNING = "ck_chat_request_attempts_charged_tokens_null_iff_running"
@@ -159,10 +164,20 @@ def load_migration_8():
     return module
 
 
+def load_migration_10():
+    spec = importlib.util.spec_from_file_location("migration_10_under_test", MIGRATION_10_FILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def current_attempt_checks():
-    """The attempt CHECKs in force at head: migration 7's, with migration 8's replacing three."""
+    """The attempt CHECKs in force at head: migration 7's, with migration 8's replacing three,
+    plus migration 10's purpose CHECK."""
+    migration_10 = load_migration_10()
     return {**dict(load_migration_7().ATTEMPT_CHECKS),
-            **dict(load_migration_8().ATTEMPT_CHECKS_CHANGED)}
+            **dict(load_migration_8().ATTEMPT_CHECKS_CHANGED),
+            migration_10.PURPOSE_CHECK_NAME: migration_10.PURPOSE_CHECK}
 
 
 def model_checks(model):
@@ -261,13 +276,14 @@ def request_id(db, owner_id):
 
 # ---------- migration #7 position and registration ----------
 
-def test_migration_7_follows_migration_6_and_migration_9_is_the_newest_head():
+def test_migration_7_follows_migration_6_and_migration_10_is_the_newest_head():
     script = ScriptDirectory.from_config(Config(str(PROJECT_ROOT / "alembic.ini")))
 
     assert script.get_revision(MIGRATION_7_REVISION).down_revision == MIGRATION_7_DOWN_REVISION
     assert script.get_revision(MIGRATION_8_REVISION).down_revision == MIGRATION_7_REVISION
     assert script.get_revision(MIGRATION_9_REVISION).down_revision == MIGRATION_8_REVISION
-    assert script.get_heads() == [MIGRATION_9_REVISION]
+    assert script.get_revision(MIGRATION_10_REVISION).down_revision == MIGRATION_9_REVISION
+    assert script.get_heads() == [MIGRATION_10_REVISION]
 
 
 def test_models_are_registered_in_app_main_and_alembic_env():
@@ -359,13 +375,14 @@ def test_chat_request_attempts_has_the_expected_columns_types_and_nullability():
     for name in ("id", "request_id", "attempt_number", "reserved_tokens", "prompt_tokens",
                  "completion_tokens", "charged_tokens"):
         assert isinstance(columns[name]["type"], sa.Integer), name
-    for name in ("status", "error_code"):
+    for name in ("status", "error_code", "purpose"):
         assert isinstance(columns[name]["type"], sa.String), name
     for name in ("lease_expires_at", "created_at", "llm_started_at", "finished_at"):
         assert isinstance(columns[name]["type"], sa.DateTime), name
         assert columns[name]["type"].timezone is True, name
     assert "now()" in columns["created_at"]["default"]
-    for name in ATTEMPT_COLUMNS - {"id", "created_at"}:
+    assert "'generation'" in columns["purpose"]["default"]
+    for name in ATTEMPT_COLUMNS - {"id", "created_at", "purpose"}:
         assert columns[name]["default"] is None, name
 
 
@@ -390,6 +407,7 @@ def test_chat_request_attempts_constraints_foreign_key_and_indexes_match_the_mod
     assert set(indexes) == {
         "uq_chat_request_attempts_one_running",
         "uq_chat_request_attempts_one_succeeded",
+        "uq_chat_request_attempts_one_rewrite",
         "ix_chat_request_attempts_llm_started_at",
     }
     running = indexes["uq_chat_request_attempts_one_running"]
@@ -398,6 +416,10 @@ def test_chat_request_attempts_constraints_foreign_key_and_indexes_match_the_mod
     assert succeeded["unique"] and succeeded["column_names"] == ["request_id"]
     assert "'running'" in running["dialect_options"]["postgresql_where"]
     assert "'succeeded'" in succeeded["dialect_options"]["postgresql_where"]
+    assert "'generation'" in succeeded["dialect_options"]["postgresql_where"]
+    rewrite = indexes["uq_chat_request_attempts_one_rewrite"]
+    assert rewrite["unique"] and rewrite["column_names"] == ["request_id"]
+    assert "'rewrite'" in rewrite["dialect_options"]["postgresql_where"]
     assert indexes["ix_chat_request_attempts_llm_started_at"]["column_names"] == [
         "llm_started_at"]
     assert not indexes["ix_chat_request_attempts_llm_started_at"]["unique"]
@@ -916,6 +938,7 @@ ATTEMPT_MATRIX = """
     CROSS JOIN (VALUES (NULL::timestamptz), (now())) AS f(finished_at)
     CROSS JOIN (VALUES (NULL::text), ('code')) AS e(error_code)
     CROSS JOIN (VALUES (NULL::timestamptz), (now())) AS t(llm_started_at)
+    CROSS JOIN (VALUES ('generation'), ('rewrite')) AS u(purpose)
 """
 
 REQUEST_MATRIX = """
@@ -934,9 +957,11 @@ def test_ts4_every_attempt_check_except_usage_valid_is_total():
 
     nulls = null_results(checks, ATTEMPT_MATRIX)
 
-    assert set(nulls) == EXPECTED_ATTEMPT_CHECKS
+    # Migration 7's own checks: everything in force except the one migration 10 added.
+    original = EXPECTED_ATTEMPT_CHECKS - {load_migration_10().PURPOSE_CHECK_NAME}
+    assert set(nulls) == original
     assert {name: n for name, n in nulls.items() if name != USAGE} == {
-        name: 0 for name in EXPECTED_ATTEMPT_CHECKS - {USAGE}}
+        name: 0 for name in original - {USAGE}}
 
 
 def test_ts4_usage_valid_is_null_only_when_both_usage_values_are_absent():

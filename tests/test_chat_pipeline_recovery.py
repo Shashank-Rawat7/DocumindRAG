@@ -351,6 +351,18 @@ def test_every_terminal_status_is_recognized(owner, status):
         assert read_attempt_summary(db, rid).terminal.status == status
 
 
+def test_a_rewrite_attempt_is_not_a_terminal_generation_attempt(owner):
+    rid = make_request(owner)
+    add_attempt(rid, "uncertain", reserved=10, charged=10, purpose="rewrite")
+    with SessionLocal() as db:
+        summary = read_attempt_summary(db, rid)
+    assert summary.running is False
+    assert summary.terminal is None
+    before = snapshot()
+    assert recover(owner, rid) == RecoveryResult(O.PROCEED)
+    assert snapshot() == before
+
+
 def test_the_summary_is_one_read_only_statement_that_commits(owner):
     rid = make_request(owner)
     with SessionLocal() as db:

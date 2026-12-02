@@ -421,7 +421,8 @@ def _publish(
     citations: tuple[Citation, ...],
     retrieved_chunks: tuple[RetrievedChunk, ...],
 ) -> PublishResult:
-    # 1. The request must be this owner's, own this attempt, and still be in progress.
+    # 1. The request must be this owner's, own this generation attempt, and still be in
+    # progress.
     request = db.execute(
         select(
             ChatRequest.status,
@@ -435,6 +436,7 @@ def _publish(
             ChatRequest.id == request_id,
             ChatRequest.owner_id == owner_id,
             attempt.id == attempt_id,
+            attempt.purpose == "generation",
         )
         .with_for_update(of=ChatRequest)
     ).first()
@@ -613,8 +615,9 @@ def reject_and_fail_request(
     One transaction, request row locked first and the attempt row second (the same order as
     ``publish_success``, ``fail_request`` and ``start_attempt``):
 
-    1. The request must be this owner's AND own this attempt (one joined, locking SELECT;
-       a mismatch is ``REQUEST_NOT_FOUND`` and nothing is written).
+    1. The request must be this owner's AND own this generation attempt (one joined, locking
+       SELECT; a mismatch, including a rewrite attempt, is ``REQUEST_NOT_FOUND`` and nothing
+       is written).
     2. The request must still be in progress, else ``ALREADY_FINALIZED``.
     3. The attempt is settled through the C8.4 fenced update (running, lease live, started);
        a stale, expired or taken-over worker stops here with no writes.
@@ -635,6 +638,7 @@ def reject_and_fail_request(
                 ChatRequest.id == request_id,
                 ChatRequest.owner_id == owner_id,
                 attempt.id == attempt_id,
+                attempt.purpose == "generation",
             )
             .with_for_update(of=ChatRequest)
         ).scalar_one_or_none()
@@ -667,8 +671,9 @@ def fail_request_after_generation(
     ``publish_success``, ``fail_request``, ``reject_and_fail_request`` and
     ``start_attempt``):
 
-    1. The request must be this owner's AND own this attempt (one joined, locking SELECT;
-       a mismatch is ``REQUEST_NOT_FOUND`` and nothing is written).
+    1. The request must be this owner's AND own this generation attempt (one joined, locking
+       SELECT; a mismatch, including a rewrite attempt, is ``REQUEST_NOT_FOUND`` and nothing
+       is written).
     2. The request must still be in progress, else ``ALREADY_FINALIZED``.
     3. The attempt is settled through the C8.4 fenced update (running, lease live, started):
        ``failed_with_usage`` charging the actual usage, or, when the provider reported no
@@ -692,6 +697,7 @@ def fail_request_after_generation(
                 ChatRequest.id == request_id,
                 ChatRequest.owner_id == owner_id,
                 attempt.id == attempt_id,
+                attempt.purpose == "generation",
             )
             .with_for_update(of=ChatRequest)
         ).scalar_one_or_none()

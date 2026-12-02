@@ -21,6 +21,8 @@ class ChatRequestAttempt(Base):
     status is the attempt's outcome (8 values). charged_tokens is NULL only while the
     attempt is running; every other status has a non-NULL charge (see the CHECKs).
     llm_started_at is committed BEFORE the Groq call: NULL proves no call was issued.
+    purpose is 'generation' or 'rewrite'; attempt_number is shared between the two, and a
+    request has at most one rewrite row.
     Every CHECK below is written so it can never evaluate to NULL (PostgreSQL accepts
     a row when a CHECK is NULL); the one deliberate exception is usage_valid, where
     absent usage is valid. This model holds the schema only: lease and fencing
@@ -94,8 +96,13 @@ class ChatRequestAttempt(Base):
             "AND charged_tokens IS NOT NULL AND charged_tokens = reserved_tokens)",
             name="ck_chat_request_attempts_charge_consistent",
         ),
-        # Partial unique indexes: the database backstop for "one live attempt" and
-        # "one success" per request (first partial indexes in this project).
+        CheckConstraint(
+            "purpose IN ('generation', 'rewrite')",
+            name="ck_chat_request_attempts_purpose_valid",
+        ),
+        # Partial unique indexes: the database backstop for "one live attempt" (either
+        # purpose), "one successful generation" and "one rewrite" per request (first
+        # partial indexes in this project).
         Index(
             "uq_chat_request_attempts_one_running",
             "request_id",
@@ -106,7 +113,13 @@ class ChatRequestAttempt(Base):
             "uq_chat_request_attempts_one_succeeded",
             "request_id",
             unique=True,
-            postgresql_where=text("status = 'succeeded'"),
+            postgresql_where=text("status = 'succeeded' AND purpose = 'generation'"),
+        ),
+        Index(
+            "uq_chat_request_attempts_one_rewrite",
+            "request_id",
+            unique=True,
+            postgresql_where=text("purpose = 'rewrite'"),
         ),
         # Half-open UTC day-range quota scans by llm_started_at.
         Index("ix_chat_request_attempts_llm_started_at", "llm_started_at"),
@@ -125,6 +138,8 @@ class ChatRequestAttempt(Base):
     # 1-based per request.
     attempt_number = Column(Integer, nullable=False)
     status = Column(String, nullable=False)
+    # 'generation' or 'rewrite'. The database default keeps older inserts generation.
+    purpose = Column(String, nullable=False, server_default=text("'generation'"))
     # Set if and only if status = 'running'. Compared against clock_timestamp() by C8.
     lease_expires_at = Column(DateTime(timezone=True), nullable=True)
     # Recorded per attempt so history survives later cap changes; the value comes from C8.
