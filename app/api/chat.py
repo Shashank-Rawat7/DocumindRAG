@@ -3,7 +3,8 @@
 The endpoint is thin glue. Everything else already exists and is reused unchanged:
 
     C10.3 dependencies   authentication, body and question validation, conversation ownership,
-                         Idempotency-Key, readiness, embedder, per-request provider
+                         Idempotency-Key, readiness, embedder, per-request provider, and the
+                         contextualizer (None while contextualization is disabled)
     register_request     the idempotency record (one INSERT ... ON CONFLICT, own transaction)
     run_chat_pipeline    recovery, quota, retrieval, generation, publication (C9)
     chat_errors          the fixed public status and text of every failure
@@ -48,6 +49,7 @@ from app.api.chat_deps import (
     chat_provider,
     owned_ask,
     ready_settings,
+    request_contextualizer,
     request_idempotency_key,
 )
 from app.api.chat_errors import (
@@ -66,7 +68,7 @@ from app.crud.conversation import get_message_pair_with_citations
 from app.models.message import Message
 from app.models.message_citation import MessageCitation
 from app.rag.chat_idempotency import canonical_request_sha256
-from app.rag.chat_pipeline import PipelineOutcome, run_chat_pipeline
+from app.rag.chat_pipeline import Contextualizer, PipelineOutcome, run_chat_pipeline
 from app.rag.chat_provider import ChatProvider
 from app.rag.chat_request_registration import RegistrationOutcome, register_request
 from app.rag.embedder import Embedder
@@ -160,6 +162,7 @@ def ask(
     embedder: Embedder = Depends(chat_embedder),  # noqa: B008
     provider: ChatProvider = Depends(chat_provider),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
+    contextualizer: Contextualizer | None = Depends(request_contextualizer),  # noqa: B008
 ):
     """Answer a question, replay a finished request, or report why there is no answer.
 
@@ -170,7 +173,9 @@ def ask(
     started = perf_counter()
     trace = _AskTrace(conversation_id=ctx.conversation_id)
     try:
-        response = _answer(trace, ctx, key, settings, embedder, provider, db)
+        response = _answer(
+            trace, ctx, key, settings, embedder, provider, db, contextualizer
+        )
         trace.http_status = 200
         return response
     except HTTPException as exc:
@@ -199,6 +204,7 @@ def _answer(
     embedder: Embedder,
     provider: ChatProvider,
     db: Session,
+    contextualizer: Contextualizer | None,
 ) -> AskResponse:
     registered = register_request(
         db,
@@ -224,6 +230,7 @@ def _answer(
         provider=provider,
         settings=settings,
         embedder=embedder,
+        contextualizer=contextualizer,
     )
     replayed = result.outcome in _REPLAYED
     trace.outcome = result.outcome.value

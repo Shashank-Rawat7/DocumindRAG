@@ -10,10 +10,12 @@ import subprocess
 import sys
 
 import pytest
+from pydantic import SecretStr
 
 from app.core import chat_config
 from app.core.chat_config import (
     DEFAULT_MODEL,
+    ENV_CONTEXTUALIZATION_ENABLED,
     ENV_DAILY_TOKEN_LIMIT,
     ENV_GROQ_API_KEY,
     ENV_MODEL,
@@ -66,6 +68,7 @@ class TestValidLoad:
     ):
         monkeypatch.delenv(ENV_DAILY_TOKEN_LIMIT, raising=False)
         monkeypatch.delenv(ENV_GROQ_API_KEY, raising=False)
+        monkeypatch.delenv(ENV_CONTEXTUALIZATION_ENABLED, raising=False)
         with pytest.raises(ChatConfigError):
             load_chat_settings()
         monkeypatch.setenv(ENV_DAILY_TOKEN_LIMIT, "250000")
@@ -247,6 +250,190 @@ class TestErrorReporting:
             load_chat_settings({})
 
 
+INVALID_FLAG_VALUES = [
+    "",
+    "True",
+    "TRUE",
+    "tRue",
+    "False",
+    "FALSE",
+    " true",
+    "true ",
+    "true\n",
+    " false",
+    "1",
+    "0",
+    "yes",
+    "no",
+    "on",
+    "off",
+    "enabled",
+    "\uff54rue",  # fullwidth "t"
+]
+
+
+def approve_activation(monkeypatch):
+    """Test-only: stand in for the reviewed code change that would approve activation."""
+    monkeypatch.setattr(chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", True)
+
+
+def flag_env(value):
+    return good_env(**{ENV_CONTEXTUALIZATION_ENABLED: value})
+
+
+class TestContextualizationFlag:
+    def test_the_variable_name(self):
+        assert ENV_CONTEXTUALIZATION_ENABLED == "CHAT_CONTEXTUALIZATION_ENABLED"
+
+    def test_activation_is_not_approved_in_this_build(self):
+        assert chat_config.CONTEXTUALIZATION_ACTIVATION_APPROVED is False
+
+    def test_unset_is_disabled(self):
+        assert load_chat_settings(good_env()).contextualization_enabled is False
+
+    def test_explicit_false_is_disabled(self):
+        s = load_chat_settings(flag_env("false"))
+        assert s.contextualization_enabled is False
+
+    def test_true_is_refused_while_activation_is_not_approved(self):
+        with pytest.raises(ChatConfigError, match="not approved") as info:
+            load_chat_settings(flag_env("true"))
+        assert ENV_CONTEXTUALIZATION_ENABLED in str(info.value)
+
+    def test_true_is_enabled_once_activation_is_approved(self, monkeypatch):
+        approve_activation(monkeypatch)
+        s = load_chat_settings(flag_env("true"))
+        assert s.contextualization_enabled is True
+
+    @pytest.mark.parametrize("raw", [None, "false"])
+    def test_approval_alone_does_not_enable_it(self, monkeypatch, raw):
+        approve_activation(monkeypatch)
+        assert load_chat_settings(flag_env(raw)).contextualization_enabled is False
+
+    @pytest.mark.parametrize("approved", [1, "true", "False", None])
+    def test_only_the_literal_true_constant_approves(self, monkeypatch, approved):
+        monkeypatch.setattr(
+            chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", approved
+        )
+        with pytest.raises(ChatConfigError, match="not approved"):
+            load_chat_settings(flag_env("true"))
+        with pytest.raises(ChatConfigError, match="not approved"):
+            ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL, True)
+
+    @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize("raw", INVALID_FLAG_VALUES)
+    def test_empty_and_other_strings_are_rejected(self, monkeypatch, raw, approved):
+        if approved:
+            approve_activation(monkeypatch)
+        with pytest.raises(ChatConfigError, match='exactly "true" or "false"') as info:
+            load_chat_settings(flag_env(raw))
+        assert ENV_CONTEXTUALIZATION_ENABLED in str(info.value)
+
+    @pytest.mark.parametrize("raw", [True, False, 0, 1, b"true", ["true"]])
+    def test_non_strings_are_rejected(self, monkeypatch, raw):
+        approve_activation(monkeypatch)
+        with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):
+            load_chat_settings(flag_env(raw))
+
+    def test_a_rejected_value_is_not_echoed(self):
+        with pytest.raises(ChatConfigError) as info:
+            load_chat_settings(flag_env("do-not-echo-this-value"))
+        assert "do-not-echo-this-value" not in str(info.value) + repr(info.value)
+
+    def test_it_is_reported_together_with_other_problems(self):
+        env = good_env(
+            **{ENV_DAILY_TOKEN_LIMIT: None, ENV_CONTEXTUALIZATION_ENABLED: "maybe"}
+        )
+        with pytest.raises(ChatConfigError) as info:
+            load_chat_settings(env)
+        message = str(info.value)
+        assert ENV_DAILY_TOKEN_LIMIT in message
+        assert ENV_CONTEXTUALIZATION_ENABLED in message
+
+    def test_unset_and_false_load_identical_settings(self):
+        unset = load_chat_settings(good_env())
+        false = load_chat_settings(flag_env("false"))
+        for field in ("daily_token_limit", "model", "contextualization_enabled"):
+            assert getattr(unset, field) == getattr(false, field)
+        assert unset.groq_api_key.get_secret_value() == KEY
+        assert false.groq_api_key.get_secret_value() == KEY
+
+    def test_other_error_messages_are_unchanged_when_disabled(self):
+        messages = []
+        for flag in (None, "false"):
+            with pytest.raises(ChatConfigError) as info:
+                load_chat_settings(
+                    good_env(
+                        **{ENV_GROQ_API_KEY: None, ENV_CONTEXTUALIZATION_ENABLED: flag}
+                    )
+                )
+            messages.append(str(info.value))
+        assert (
+            messages
+            == [f"invalid chat configuration: {ENV_GROQ_API_KEY} is required"] * 2
+        )
+
+
+class TestContextualizationFlagOnDirectConstruction:
+    def test_existing_three_argument_constructors_still_work(self):
+        positional = ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL)
+        keyword = ChatSettings(
+            groq_api_key=SecretStr(KEY), daily_token_limit=100000, model=DEFAULT_MODEL
+        )
+        assert positional.contextualization_enabled is False
+        assert keyword.contextualization_enabled is False
+
+    def test_the_new_field_is_last_and_the_only_one_with_a_default(self):
+        fields = dataclasses.fields(ChatSettings)
+        assert [f.name for f in fields] == [
+            "groq_api_key",
+            "daily_token_limit",
+            "model",
+            "contextualization_enabled",
+        ]
+        assert [f.default is dataclasses.MISSING for f in fields] == [
+            True,
+            True,
+            True,
+            False,
+        ]
+        assert fields[-1].default is False
+
+    def test_enabling_by_hand_is_refused_while_not_approved(self):
+        with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):
+            ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL, True)
+        with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):
+            ChatSettings(
+                groq_api_key=SecretStr(KEY),
+                daily_token_limit=100000,
+                model=DEFAULT_MODEL,
+                contextualization_enabled=True,
+            )
+
+    def test_replace_cannot_enable_it_while_not_approved(self):
+        disabled = load_chat_settings(good_env())
+        with pytest.raises(ChatConfigError, match="not approved"):
+            dataclasses.replace(disabled, contextualization_enabled=True)
+
+    def test_the_field_cannot_be_assigned(self):
+        s = load_chat_settings(good_env())
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            s.contextualization_enabled = True  # type: ignore[misc]
+
+    def test_construction_by_hand_is_allowed_once_approved(self, monkeypatch):
+        approve_activation(monkeypatch)
+        s = ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL, True)
+        assert s.contextualization_enabled is True
+
+    @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize("value", [None, 0, 1, "", "false", "true"])
+    def test_non_bool_values_are_refused(self, monkeypatch, value, approved):
+        if approved:
+            approve_activation(monkeypatch)
+        with pytest.raises(ChatConfigError, match="must be a bool"):
+            ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL, value)
+
+
 class TestConstants:
     def test_approved_values(self):
         assert TOP_K == 4
@@ -267,6 +454,18 @@ class TestConstants:
     def test_reservation_fits_the_per_request_ceiling(self):
         assert MAX_REQUEST_RESERVATION <= PER_REQUEST_TOKEN_CEILING
 
+    def test_the_rewrite_reservation_matches_the_rewrite_limits(self):
+        from app.rag import chat_contextualize
+
+        assert chat_config.MAX_REWRITE_RESERVATION == (
+            chat_contextualize.MAX_REWRITE_PROMPT_TOKENS
+            + chat_contextualize.MAX_REWRITE_COMPLETION_TOKENS
+        )
+        assert (
+            chat_config.MAX_REWRITE_RESERVATION + MAX_REQUEST_RESERVATION
+            <= PER_REQUEST_TOKEN_CEILING
+        )
+
     def test_ceiling_is_documented_as_not_a_tpm_safeguard(self):
         doc = chat_config.__doc__ or ""
         assert "not a safeguard for Groq's tokens-per-minute" in doc
@@ -278,6 +477,7 @@ class TestConstants:
             ("LEASE_SECONDS", 44),
             ("PROMPT_TOKEN_BUDGET", 5000),
             ("MAX_REQUEST_RESERVATION", PER_REQUEST_TOKEN_CEILING + 1),
+            ("MAX_REWRITE_RESERVATION", PER_REQUEST_TOKEN_CEILING),
         ],
     )
     def test_invariant_check_fires_when_violated(self, monkeypatch, name, value):

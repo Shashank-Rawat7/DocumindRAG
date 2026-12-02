@@ -1,4 +1,4 @@
-"""Atomic quota reservation and attempt start (Component 12 / C8.3).
+"""Atomic quota reservation and attempt start (Component 12 / C8.3; rewrite admission R5.2).
 
 ``start_attempt`` reserves ``reserved_tokens`` against the owner's daily quota and, in the
 same transaction, creates the next ``running`` attempt for an ``in_progress`` request. It
@@ -35,11 +35,24 @@ Outcomes (nothing is written for any outcome except STARTED):
                            unaffected)
     RETRY_LIMIT_REACHED    the request already has two rate_limited generation attempts
                            (one 429 retry)
+    REQUEST_CEILING_EXCEEDED  the request has a rewrite attempt and its reservation plus
+                           this one exceeds PER_REQUEST_TOKEN_CEILING
 
-Purposes. An attempt is a generation or a rewrite attempt (``purpose``). ``start_attempt``
-creates generation attempts only. The paid-attempt guard and the 429 cap count generation
-attempts only; the running check and the daily usage cover every purpose. Attempt numbers are
-shared across purposes.
+Purposes (R5.2). ``start_attempt`` creates generation attempts. The paid-attempt guard and the
+429 cap count generation attempts only, so a rewrite attempt in any settled status neither
+blocks generation nor uses its retry. The running check and daily usage cover both purposes.
+Attempt numbers are shared: after a rewrite (1), generation is 2 and its 429 retry is 3.
+When a rewrite attempt exists, ``rewrite reserved_tokens + this reserved_tokens`` must not
+exceed PER_REQUEST_TOKEN_CEILING. Earlier generation attempts are not added. The rewrite's
+reservation counts whatever its status or charge. This limits reservations, not billed
+tokens. Without a rewrite attempt no per-request ceiling is applied here.
+
+``start_rewrite_attempt`` reserves the one rewrite attempt of a request, under the same user
+and request locks. It requires an in-progress request with NO attempt of any kind (so a
+rewrite is never retried, whatever became of it), a reservation of at most
+MAX_REWRITE_RESERVATION, and daily room for this reservation plus MAX_REQUEST_RESERVATION.
+That generation headroom is checked, not held: other requests may consume it later. No
+outcome of either function changes the request.
 
 Admission guard (C9.5a). No second non-429 generation attempt is admitted for a request; the
 explicitly permitted 429 retry remains available. Once an attempt ended ``succeeded``,
@@ -74,6 +87,11 @@ from enum import Enum
 from sqlalchemy import case, func, insert, select, text
 from sqlalchemy.orm import Session
 
+from app.core.chat_config import (
+    MAX_REQUEST_RESERVATION,
+    MAX_REWRITE_RESERVATION,
+    PER_REQUEST_TOKEN_CEILING,
+)
 from app.models.chat_request import ChatRequest
 from app.models.chat_request_attempt import ChatRequestAttempt
 from app.rag.chat_idempotency import ChatIdempotencyError
@@ -83,7 +101,10 @@ __all__ = [
     "AttemptStartArgumentError",
     "AttemptStartOutcome",
     "AttemptStartResult",
+    "RewriteStartOutcome",
+    "RewriteStartResult",
     "start_attempt",
+    "start_rewrite_attempt",
 ]
 
 _INT32_MAX = 2_147_483_647  # reserved_tokens is a 32-bit INTEGER column
@@ -116,11 +137,33 @@ class AttemptStartOutcome(str, Enum):
     ATTEMPT_ALREADY_RUNNING = "attempt_already_running"
     GENERATION_ALREADY_ATTEMPTED = "generation_already_attempted"
     RETRY_LIMIT_REACHED = "retry_limit_reached"
+    REQUEST_CEILING_EXCEEDED = "request_ceiling_exceeded"
 
 
 @dataclass(frozen=True, slots=True)
 class AttemptStartResult:
     outcome: AttemptStartOutcome
+    attempt_id: int | None = None  # STARTED only
+    attempt_number: int | None = None  # STARTED only
+    used_tokens: int | None = (
+        None  # STARTED and QUOTA_EXCEEDED: usage before this reservation
+    )
+
+
+class RewriteStartOutcome(str, Enum):
+    STARTED = "started"
+    QUOTA_EXCEEDED = "quota_exceeded"
+    REQUEST_NOT_FOUND = "request_not_found"
+    REQUEST_NOT_IN_PROGRESS = "request_not_in_progress"
+    ATTEMPT_ALREADY_RUNNING = "attempt_already_running"
+    REWRITE_ALREADY_ATTEMPTED = "rewrite_already_attempted"
+    GENERATION_ALREADY_PRESENT = "generation_already_present"
+    REQUEST_CEILING_EXCEEDED = "request_ceiling_exceeded"
+
+
+@dataclass(frozen=True, slots=True)
+class RewriteStartResult:
+    outcome: RewriteStartOutcome
     attempt_id: int | None = None  # STARTED only
     attempt_number: int | None = None  # STARTED only
     used_tokens: int | None = (
@@ -286,6 +329,19 @@ def start_attempt(
         if rate_limited >= _MAX_RATE_LIMITED_ATTEMPTS:
             return AttemptStartResult(AttemptStartOutcome.RETRY_LIMIT_REACHED)
 
+        # 3c. A rewrite reservation and this one share the per-request ceiling. Only the
+        # rewrite row is added: an earlier 429'd generation attempt is not.
+        rewrite_reserved = db.execute(
+            select(attempt.reserved_tokens).where(
+                attempt.request_id == request_id, attempt.purpose == "rewrite"
+            )
+        ).scalar_one_or_none()
+        if (
+            rewrite_reserved is not None
+            and rewrite_reserved + reserved_tokens > PER_REQUEST_TOKEN_CEILING
+        ):
+            return AttemptStartResult(AttemptStartOutcome.REQUEST_CEILING_EXCEEDED)
+
         # 4. Usage for the current UTC day (database clock), including live unstarted holds.
         used = _daily_usage_for_admission(db, owner_id)
         if used + reserved_tokens > daily_limit_tokens:
@@ -311,5 +367,65 @@ def start_attempt(
             AttemptStartOutcome.STARTED,
             attempt_id=attempt_id,
             attempt_number=attempt_number,
+            used_tokens=used,
+        )
+
+
+def start_rewrite_attempt(
+    db: Session,
+    owner_id: int,
+    request_id: int,
+    *,
+    reserved_tokens: int,
+    daily_limit_tokens: int,
+    lease_seconds: int,
+) -> RewriteStartResult:
+    """Reserve the one rewrite attempt of a request (see "Purposes" in the module docstring)."""
+    _check_int("owner_id", owner_id, 1)
+    _check_int("request_id", request_id, 1)
+    _check_int("reserved_tokens", reserved_tokens, 1, _INT32_MAX)
+    _check_int("daily_limit_tokens", daily_limit_tokens, 1)
+    _check_int("lease_seconds", lease_seconds, 1)
+
+    attempt = ChatRequestAttempt
+    with db.begin():
+        request_status = _lock_owner_and_request(db, owner_id, request_id)
+        if request_status is None:
+            return RewriteStartResult(RewriteStartOutcome.REQUEST_NOT_FOUND)
+        if request_status != "in_progress":
+            return RewriteStartResult(RewriteStartOutcome.REQUEST_NOT_IN_PROGRESS)
+
+        # Any existing attempt refuses the rewrite. Attempts are created only under the
+        # request lock held here, so "none" cannot change before the insert.
+        existing = db.execute(
+            select(attempt.purpose, attempt.status).where(
+                attempt.request_id == request_id
+            )
+        ).all()
+        if any(row.status == "running" for row in existing):
+            return RewriteStartResult(RewriteStartOutcome.ATTEMPT_ALREADY_RUNNING)
+        if any(row.purpose == "rewrite" for row in existing):
+            return RewriteStartResult(RewriteStartOutcome.REWRITE_ALREADY_ATTEMPTED)
+        if existing:
+            return RewriteStartResult(RewriteStartOutcome.GENERATION_ALREADY_PRESENT)
+
+        if reserved_tokens > MAX_REWRITE_RESERVATION:
+            return RewriteStartResult(RewriteStartOutcome.REQUEST_CEILING_EXCEEDED)
+
+        # Daily room for the rewrite AND the largest generation that may follow it.
+        used = _daily_usage_for_admission(db, owner_id)
+        if used + reserved_tokens + MAX_REQUEST_RESERVATION > daily_limit_tokens:
+            return RewriteStartResult(
+                RewriteStartOutcome.QUOTA_EXCEEDED, used_tokens=used
+            )
+
+        # The request has no attempt, so the rewrite is attempt 1.
+        attempt_id = _insert_running_attempt(
+            db, request_id, 1, "rewrite", reserved_tokens, lease_seconds
+        )
+        return RewriteStartResult(
+            RewriteStartOutcome.STARTED,
+            attempt_id=attempt_id,
+            attempt_number=1,
             used_tokens=used,
         )

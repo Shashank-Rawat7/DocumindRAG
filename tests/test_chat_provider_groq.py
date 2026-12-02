@@ -6,6 +6,7 @@ do NOT prove Groq's live API accepts every parameter (that is C9.7).
 
 from __future__ import annotations
 
+import inspect
 import json
 
 import groq
@@ -15,7 +16,9 @@ from pydantic import SecretStr
 
 from app.core import chat_config
 from app.core.chat_config import ChatSettings
+from app.rag import chat_contextualize as cc
 from app.rag import chat_provider_groq as gp
+from app.rag.chat_history import HistoryTurn
 from app.rag.chat_provider import ProviderResultKind as K
 from app.rag.chat_provider import ProviderUsage, SettlementAction, settlement_action
 from app.rag.chat_provider_groq import GroqChatProvider
@@ -553,3 +556,299 @@ def test_unexpected_exception_while_decoding_body_propagates():
     p._client.chat.completions.with_raw_response.create = lambda **kw: Raw()
     with pytest.raises(_Unexpected):
         p.generate(SYSTEM, USER)
+
+
+# ---------------------------------------------------------------- rewrite
+CAP = 256
+FOLLOW_UP = "How long does it last?"
+STANDALONE = "How long does the parental leave policy last?"
+
+
+def rew(handler, cap=CAP, settings=None):
+    p, rec = provider(handler, settings=settings)
+    return p.rewrite(SYSTEM, USER, max_completion_tokens=cap), rec
+
+
+def content_body(content, finish_reason="stop"):
+    payload = body()
+    payload["choices"][0].update(finish_reason=finish_reason)
+    payload["choices"][0]["message"]["content"] = content
+    return payload
+
+
+def test_rewrite_signature_matches_the_protocol():
+    # eval_str: only the adapter module postpones annotation evaluation.
+    expected = inspect.signature(cc.RewriteProvider.rewrite, eval_str=True)
+    actual = inspect.signature(GroqChatProvider.rewrite, eval_str=True)
+    assert actual == expected
+
+
+def test_rewrite_cap_matches_the_contextualization_limit():
+    assert gp.MAX_REWRITE_COMPLETION_CAP == cc.MAX_REWRITE_COMPLETION_TOKENS == CAP
+
+
+def test_rewrite_request_shape():
+    result, rec = rew(ok_handler())
+    assert result.kind is K.COMPLETED
+    assert len(rec.requests) == 1
+    req = rec.requests[0]
+    assert req.method == "POST"
+    assert str(req.url) == "https://api.groq.com/openai/v1/chat/completions"
+    assert req.headers["authorization"] == f"Bearer {KEY}"
+    sent = json.loads(req.content)
+    assert sent == {
+        "model": "openai/gpt-oss-20b",
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": USER},
+        ],
+        "temperature": 0.2,
+        "max_completion_tokens": 256,
+        "reasoning_effort": "low",
+        "stream": False,
+    }
+    for forbidden in ("user", "include_reasoning", "reasoning_format", "max_tokens"):
+        assert forbidden not in sent
+
+
+@pytest.mark.parametrize("cap", [1, 100, 255, 256])
+def test_rewrite_sends_the_given_cap(cap):
+    _, rec = rew(ok_handler(), cap=cap)
+    assert json.loads(rec.requests[0].content)["max_completion_tokens"] == cap
+
+
+def test_rewrite_uses_the_configured_model_and_timeouts():
+    _, rec = rew(ok_handler(), settings=make_settings("openai/gpt-oss-120b"))
+    request = rec.requests[0]
+    assert json.loads(request.content)["model"] == "openai/gpt-oss-120b"
+    assert request.extensions["timeout"] == {
+        "connect": 3,
+        "read": 30,
+        "write": 3,
+        "pool": 2,
+    }
+
+
+def test_generate_is_unaffected_by_a_rewrite_on_the_same_instance():
+    p, rec = provider(ok_handler())
+    p.generate(SYSTEM, USER)
+    p.rewrite(SYSTEM, USER, max_completion_tokens=7)
+    p.generate(SYSTEM, USER)
+    first, second, third = (json.loads(r.content) for r in rec.requests)
+    assert first == third
+    assert first["max_completion_tokens"] == 1024
+    assert second == {**first, "max_completion_tokens": 7}
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [0, -1, 257, 1024, True, False, 1.0, 256.0, float("nan"), "256", b"1", None],
+)
+def test_rewrite_invalid_cap_does_not_call_provider(cap):
+    p, rec = provider(ok_handler())
+    with pytest.raises(ValueError, match="max_completion_tokens"):
+        p.rewrite(SYSTEM, USER, max_completion_tokens=cap)
+    assert rec.requests == []
+
+
+def test_rewrite_cap_is_a_required_keyword():
+    p, rec = provider(ok_handler())
+    with pytest.raises(TypeError):
+        p.rewrite(SYSTEM, USER)
+    with pytest.raises(TypeError):
+        p.rewrite(SYSTEM, USER, CAP)
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "\n\t", None, b"x", 5])
+def test_rewrite_invalid_message_does_not_call_provider(bad):
+    p, rec = provider(ok_handler())
+    with pytest.raises(ValueError, match="messages"):
+        p.rewrite(bad, USER, max_completion_tokens=CAP)
+    with pytest.raises(ValueError, match="messages"):
+        p.rewrite(SYSTEM, bad, max_completion_tokens=CAP)
+    assert rec.requests == []
+
+
+def test_rewrite_success_returns_content_and_usage():
+    result, rec = rew(ok_handler(content_body(STANDALONE)))
+    assert result.kind is K.COMPLETED
+    assert result.content == STANDALONE
+    assert result.usage == ProviderUsage(100, 20)
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize("content", ["How long does the", ""])
+def test_rewrite_truncated_is_unusable_and_keeps_usage(content):
+    result, rec = rew(ok_handler(content_body(content, "length")))
+    assert (result.kind, result.error_code) == (K.UNUSABLE, "invalid_response")
+    assert result.content is None
+    assert result.usage == ProviderUsage(100, 20)
+    assert settlement_action(result) is SettlementAction.FAIL_WITH_USAGE
+    assert len(rec.requests) == 1
+
+
+def test_rewrite_undecodable_body_is_unusable():
+    result, rec = rew(lambda request: httpx.Response(200, text="not json"))
+    assert result.kind is K.UNUSABLE
+    assert result.usage is None
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "status, headers, kind, code, retry_after_ms",
+    [
+        (429, {"retry-after": "15"}, K.RATE_LIMITED, "provider_rate_limited", 15000),
+        (429, {}, K.RATE_LIMITED, "provider_rate_limited", None),
+        (400, {}, K.REJECTED, "provider_rejected", None),
+        (401, {}, K.REJECTED, "provider_rejected", None),
+        (403, {}, K.REJECTED, "provider_rejected", None),
+        (404, {}, K.REJECTED, "provider_rejected", None),
+        (413, {}, K.REJECTED, "provider_rejected", None),
+        (422, {}, K.REJECTED, "provider_rejected", None),
+        (408, {}, K.UNCERTAIN, "provider_unavailable", None),
+        (500, {}, K.UNCERTAIN, "provider_unavailable", None),
+        (503, {"x-should-retry": "true"}, K.UNCERTAIN, "provider_unavailable", None),
+    ],
+)
+def test_rewrite_statuses_are_classified_without_retry(
+    status, headers, kind, code, retry_after_ms
+):
+    result, rec = rew(status_handler(status, headers))
+    assert (result.kind, result.error_code) == (kind, code)
+    assert result.retry_after_ms == retry_after_ms
+    assert "SECRET-ERR" not in repr(result) and KEY not in repr(result)
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "exc, kind, code",
+    [
+        (httpx.ConnectError("c"), K.REJECTED, "provider_unavailable"),
+        (httpx.ConnectTimeout("ct"), K.REJECTED, "provider_unavailable"),
+        (httpx.PoolTimeout("pt"), K.REJECTED, "provider_unavailable"),
+        (httpx.ReadTimeout("r"), K.UNCERTAIN, "provider_timeout"),
+        (httpx.WriteTimeout("w"), K.UNCERTAIN, "provider_timeout"),
+        (httpx.ReadError("re"), K.UNCERTAIN, "provider_unavailable"),
+        (httpx.RemoteProtocolError("rp"), K.UNCERTAIN, "provider_unavailable"),
+    ],
+)
+def test_rewrite_transport_failures_are_classified_without_retry(exc, kind, code):
+    result, rec = rew(raising(exc))
+    assert (result.kind, result.error_code) == (kind, code)
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "exc", [_Unexpected("bug"), RuntimeError("bug"), KeyError("k"), TypeError("t")]
+)
+def test_rewrite_unexpected_exception_propagates_unchanged(exc):
+    p, rec = provider(ok_handler())
+    calls = []
+
+    def boom(**kwargs):
+        calls.append(kwargs)
+        raise exc
+
+    p._client.chat.completions.with_raw_response.create = boom
+    with pytest.raises(type(exc)) as info:
+        p.rewrite(SYSTEM, USER, max_completion_tokens=CAP)
+    assert info.value is exc
+    assert len(calls) == 1
+    assert rec.requests == []
+
+
+def test_rewrite_unexpected_exception_while_decoding_body_propagates():
+    class Raw:
+        class http_response:
+            @staticmethod
+            def json():
+                raise _Unexpected("bug")
+
+    p, _ = provider(ok_handler())
+    p._client.chat.completions.with_raw_response.create = lambda **kw: Raw()
+    with pytest.raises(_Unexpected):
+        p.rewrite(SYSTEM, USER, max_completion_tokens=CAP)
+
+
+@pytest.mark.parametrize(
+    "content, finish_reason",
+    [(STANDALONE, "stop"), ("partial", "length"), ("", "stop"), (None, "stop")],
+)
+def test_rewrite_reasoning_never_leaks(content, finish_reason, caplog):
+    caplog.set_level("DEBUG")
+    result, _ = rew(ok_handler(content_body(content, finish_reason)))
+    assert REASONING not in repr(result)
+    assert REASONING not in (result.content or "")
+    assert REASONING not in caplog.text
+    assert not hasattr(result, "reasoning")
+
+
+def test_rewrite_reasoning_in_an_error_body_never_surfaces():
+    def handler(request):
+        return httpx.Response(500, json={"error": {"message": REASONING}})
+
+    result, _ = rew(handler)
+    assert REASONING not in repr(result)
+
+
+def test_rewrite_argument_errors_reveal_no_input():
+    p, _ = provider(ok_handler())
+    with pytest.raises(ValueError) as info:
+        p.rewrite("SECRET-TEXT", "SECRET-TEXT", max_completion_tokens="SECRET-CAP")
+    assert "SECRET" not in str(info.value) and KEY not in str(info.value)
+
+
+def contextualize(handler):
+    """Plan a real rewrite, send it through the adapter and interpret the result."""
+    turns = (
+        HistoryTurn(
+            user_message_id=102,
+            assistant_message_id=103,
+            user_seq=1,
+            user_content="What is the parental leave policy?",
+            assistant_content="An answer.",
+        ),
+    )
+    plan = cc.plan_rewrite(FOLLOW_UP, turns, conversation_id=41)
+    assert type(plan) is cc.RewritePlan
+    p, rec = provider(handler)
+    result = p.rewrite(
+        plan.system_message,
+        plan.user_message,
+        max_completion_tokens=cc.MAX_REWRITE_COMPLETION_TOKENS,
+    )
+    sent = json.loads(rec.requests[0].content)
+    assert [m["content"] for m in sent["messages"]] == [
+        plan.system_message,
+        plan.user_message,
+    ]
+    assert len(rec.requests) == 1
+    return cc.interpret_rewrite(plan, result)
+
+
+def test_rewrite_valid_output_is_accepted():
+    outcome = contextualize(ok_handler(content_body(f"  {STANDALONE}\n")))
+    assert outcome.status is cc.ContextStatus.REWRITTEN
+    assert outcome.query == STANDALONE
+    assert outcome.original_question == FOLLOW_UP
+
+
+@pytest.mark.parametrize(
+    "handler, status",
+    [
+        (ok_handler(content_body("How long", "length")), "PROVIDER_FAILURE"),
+        (ok_handler(content_body("")), "PROVIDER_FAILURE"),
+        (status_handler(429), "PROVIDER_FAILURE"),
+        (status_handler(401), "PROVIDER_FAILURE"),
+        (raising(httpx.ReadTimeout("r")), "PROVIDER_FAILURE"),
+        (raising(httpx.ConnectError("c")), "PROVIDER_FAILURE"),
+        (ok_handler(content_body("one line\nand another")), "INVALID_OUTPUT"),
+        (ok_handler(content_body("x" * 501)), "INVALID_OUTPUT"),
+        (ok_handler(content_body(cc.UNRESOLVED_REPLY)), "UNRESOLVED"),
+    ],
+)
+def test_rewrite_unusable_output_falls_back_to_the_original(handler, status):
+    outcome = contextualize(handler)
+    assert outcome.status is cc.ContextStatus[status]
+    assert outcome.query == outcome.original_question == FOLLOW_UP

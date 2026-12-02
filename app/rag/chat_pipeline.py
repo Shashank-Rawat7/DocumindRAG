@@ -40,6 +40,10 @@ legitimate way to see it here is a publish that committed between R1 and R3, whi
 and reported as a replay. Anything else is reported as INCONSISTENT and nothing is written.
 
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
+
+Contextualization (R5.3.4 Stage C) is optional and off unless a caller passes ``contextualizer``.
+This module has no dependency on any contextualization module. What it accepts is defined here,
+structurally, by ``Contextualizer`` and ``ContextDecisionContract``.
 """
 
 from __future__ import annotations
@@ -49,7 +53,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Final, TypedDict
+from typing import Any, Final, Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
@@ -101,6 +105,9 @@ from app.rag.retrieval import RetrievalRequestError, retrieve_chunks
 
 __all__ = [
     "AttemptSummary",
+    "ContextDecisionContract",
+    "ContextRewriteContract",
+    "Contextualizer",
     "FailureKind",
     "PipelineArgumentError",
     "PipelineOutcome",
@@ -117,6 +124,16 @@ __all__ = [
 logger = logging.getLogger("documind")
 
 _INT32_MAX: Final = 2_147_483_647
+
+# The decision contract's vocabulary: the ``value`` of each enum member a decision carries.
+_USE_ORIGINAL: Final = "use_original"
+_USE_REWRITE: Final = "use_rewrite"
+_STOP: Final = "stop"
+_REWRITTEN: Final = "rewritten"
+_STOP_FINALIZED: Final = "finalized"
+_STOP_NOT_FOUND: Final = "not_found"
+_STOP_RUNNING_ELSEWHERE: Final = "running_elsewhere"
+_STOP_HALTED: Final = "halted"
 
 
 class PipelineArgumentError(ChatIdempotencyError):
@@ -302,9 +319,60 @@ class PipelineResult:
     published: PublishResult | None = None  # ANSWERED
 
 
+class ContextRewriteContract(Protocol):
+    """The ``rewrite`` of a USE_REWRITE decision."""
+
+    @property
+    def status(self) -> Enum: ...  # value "rewritten"
+
+    @property
+    def original_question(self) -> str: ...  # the question the contextualizer was given
+
+    @property
+    def query(self) -> str: ...  # storable, and different from the original
+
+
+class ContextDecisionContract(Protocol):
+    """A contextualizer's answer. All five attributes are required, whatever the action.
+
+    action       ``original_question``  ``rewrite``  ``stop_kind``  ``query``
+    use_original the given question     None         None           the given question
+    use_rewrite  None                   a rewrite    None           ``rewrite.query``
+    stop         None                   None         a stop kind    None
+
+    ``action``, ``stop_kind`` and ``rewrite.status`` are ``Enum`` members, matched by their
+    ``value``; a plain string is refused. Stop kinds: "not_found", "finalized",
+    "running_elsewhere", "halted". Texts are exact ``str`` objects.
+    """
+
+    @property
+    def action(self) -> Enum: ...
+
+    @property
+    def original_question(self) -> str | None: ...
+
+    @property
+    def rewrite(self) -> ContextRewriteContract | None: ...
+
+    @property
+    def stop_kind(self) -> Enum | None: ...
+
+    @property
+    def query(self) -> str | None: ...
+
+
+class Contextualizer(Protocol):
+    """Called with no transaction open on ``db``, and must leave none open."""
+
+    def __call__(
+        self, db: Session, *, owner_id: int, request_id: int, question: str
+    ) -> ContextDecisionContract: ...
+
+
 class _State(TypedDict, total=False):
     route: str
     result: PipelineResult
+    query: str  # what retrieval and the prompt use; the stored question is unchanged
     prompt: BuiltPrompt
     attempt_id: int
     provider_result: ProviderResult
@@ -426,6 +494,69 @@ def _rollback_if_open(db: Session) -> None:
         db.rollback()
 
 
+def _enum_value(member: object) -> str | None:
+    """The text value of an ``Enum`` member; None for anything else."""
+    if isinstance(member, Enum) and type(member.value) is str:
+        return member.value
+    return None
+
+
+def _is_exactly(value: object, text: str) -> bool:
+    return type(value) is str and value == text
+
+
+def _read_decision(
+    decision: object, question: str
+) -> tuple[str | None, PipelineOutcome | None] | None:
+    """Check an answer against ``ContextDecisionContract``. None means it does not satisfy it.
+
+    ``(query, None)``    go on with ``query``.
+    ``(None, outcome)``  STOP; ``outcome`` is None for a finalized request (run recovery).
+    """
+    try:
+        # Each attribute is read once, so what is checked is what is used.
+        action = _enum_value(decision.action)
+        original = decision.original_question
+        rewrite = decision.rewrite
+        stop_kind = decision.stop_kind
+        query = decision.query
+
+        if action == _USE_ORIGINAL:
+            if (
+                stop_kind is None
+                and rewrite is None
+                and _is_exactly(original, question)
+                and _is_exactly(query, question)
+            ):
+                return query, None
+        elif action == _USE_REWRITE:
+            if stop_kind is None and original is None and rewrite is not None:
+                status = _enum_value(rewrite.status)
+                source = rewrite.original_question
+                rewritten = rewrite.query
+                if (
+                    status == _REWRITTEN
+                    and _is_exactly(source, question)
+                    and _is_storable(rewritten)
+                    and rewritten != question
+                    and _is_exactly(query, rewritten)
+                ):
+                    return rewritten, None
+        elif action == _STOP and original is None and rewrite is None and query is None:
+            kind = _enum_value(stop_kind)
+            if kind == _STOP_FINALIZED:
+                return None, None
+            if kind == _STOP_NOT_FOUND:
+                return None, PipelineOutcome.NOT_FOUND
+            if kind == _STOP_RUNNING_ELSEWHERE:
+                return None, PipelineOutcome.IN_PROGRESS_ELSEWHERE
+            if kind == _STOP_HALTED:
+                return None, PipelineOutcome.STOPPED
+    except Exception:  # noqa: BLE001 - a missing or failing attribute is a malformed answer
+        return None
+    return None
+
+
 def run_chat_pipeline(
     db: Session,
     *,
@@ -436,12 +567,13 @@ def run_chat_pipeline(
     settings: ChatSettings,
     embedder: Embedder | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    contextualizer: Contextualizer | None = None,
 ) -> PipelineResult:
     """Answer one registered request. Every call runs recovery first, so replays are safe.
 
-    Graph: recover -> prepare -> start -> mark_started -> generate -> settle (-> start, once,
-    after a 429 with a usable retry-after). Each provider outcome reaches exactly one
-    settlement path (``settlement_action``):
+    Graph: recover -> [contextualize ->] prepare -> start -> mark_started -> generate -> settle
+    (-> start, once, after a 429 with a usable retry-after). Each provider outcome reaches
+    exactly one settlement path (``settlement_action``):
 
         PUBLISH          publish_success (zero citations are published; D9)
         FAIL_WITH_USAGE  fail_request_after_generation (UNUSABLE; usage if reported)
@@ -453,6 +585,23 @@ def run_chat_pipeline(
     the text, get no citation, and only their number is logged. It fails as
     ``invalid_response`` if it is nothing but invalid markers outside code and whitespace,
     or is not storable.
+
+    ``contextualizer`` (see ``Contextualizer``) adds one node after recovery; it is skipped
+    for a question that is not storable, which ``prepare`` then fails as before. It is called
+    with no transaction open, as ``contextualizer(db, owner_id=..., request_id=...,
+    question=...)``. USE_ORIGINAL and USE_REWRITE set the query that is embedded and put in the
+    prompt; the published user message is always ``question``. STOP never reaches preparation:
+
+        FINALIZED          recovery runs again and its result is returned; PROCEED from it is
+                           INCONSISTENT. No response is ever built from the decision.
+        NOT_FOUND          NOT_FOUND
+        RUNNING_ELSEWHERE  IN_PROGRESS_ELSEWHERE
+        HALTED             STOPPED; the request is left as it is
+
+    An answer that is not a valid decision is INCONSISTENT, and a transaction left open by the
+    contextualizer is rolled back and the call is STOPPED; neither goes on with the original
+    question. An exception from the contextualizer propagates unchanged, after any transaction
+    it left open is rolled back.
 
     A raised exception from ``provider.generate`` is settled as UNCERTAIN / ``internal_error``.
     Retrieval and generation never run inside a database transaction: the question is embedded
@@ -470,9 +619,53 @@ def run_chat_pipeline(
 
     def recover(state: _State) -> dict[str, Any]:
         mapped = _recovery_to_result(recover_request(db, owner_id, request_id))
-        return {"route": "prepare"} if mapped is None else done(mapped)
+        if mapped is not None:
+            return done(mapped)
+        if contextualizer is not None and _is_storable(question):
+            return {"route": "contextualize"}
+        return {"route": "prepare", "query": question}
+
+    def contextualize(state: _State) -> dict[str, Any]:
+        # Recovery closes its own transactions. If one is open anyway, nothing is discarded.
+        if db.in_transaction():
+            return done(_stopped("contextualize transaction_open"))
+        try:
+            decision = contextualizer(
+                db, owner_id=owner_id, request_id=request_id, question=question
+            )
+        except BaseException:
+            # As below: none was open before the call. The error itself is not handled.
+            _rollback_if_open(db)
+            raise
+        # None was open before the call, so an open one is the contextualizer's own.
+        if db.in_transaction():
+            db.rollback()
+            return done(_stopped("contextualize left_transaction_open"))
+        read = _read_decision(decision, question)
+        if read is None:
+            logger.error(
+                "chat pipeline request_id=%s invalid contextualization decision",
+                request_id,
+            )
+            return done(PipelineResult(PipelineOutcome.INCONSISTENT))
+        query, stop = read
+        if query is not None:
+            return {"route": "prepare", "query": query}
+        if stop is None:  # finalized: only recovery may say what is stored
+            mapped = _recovery_to_result(recover_request(db, owner_id, request_id))
+            if mapped is None:
+                logger.error(
+                    "chat pipeline request_id=%s contextualization inconsistent",
+                    request_id,
+                )
+                return done(PipelineResult(PipelineOutcome.INCONSISTENT))
+            return done(mapped)
+        if stop is PipelineOutcome.STOPPED:
+            return done(_stopped("contextualize halted"))
+        return done(PipelineResult(stop))
 
     def prepare(state: _State) -> dict[str, Any]:
+        query = state["query"]
         if not _is_storable(question):
             return done(
                 _fail_without_attempt(
@@ -485,7 +678,7 @@ def run_chat_pipeline(
             )
         try:
             engine = embedder if embedder is not None else get_embedder()
-            vector = engine.embed_query(question)  # no transaction is open here (D11)
+            vector = engine.embed_query(query)  # no transaction is open here (D11)
             with db.begin():
                 chunks = retrieve_chunks(
                     db,
@@ -494,7 +687,7 @@ def run_chat_pipeline(
                     embedding_id=engine.embedding_id,
                     top_k=TOP_K,
                 )
-            prompt = build_prompt(question, chunks)
+            prompt = build_prompt(query, chunks)
         except NoUsableContextError:
             return done(
                 _fail_without_attempt(db, owner_id, request_id, codes.NO_CONTEXT)
@@ -560,6 +753,17 @@ def run_chat_pipeline(
             return done(
                 _fail_without_attempt(
                     db, owner_id, request_id, codes.PROVIDER_RATE_LIMITED
+                )
+            )
+        if outcome is AttemptStartOutcome.REQUEST_CEILING_EXCEEDED:
+            # Unreachable with valid reservations; fail closed, never call the provider.
+            return done(
+                _fail_without_attempt(
+                    db,
+                    owner_id,
+                    request_id,
+                    codes.INTERNAL_ERROR,
+                    FailureKind.UNEXPECTED,
                 )
             )
         if outcome is AttemptStartOutcome.ATTEMPT_ALREADY_RUNNING:
@@ -749,6 +953,8 @@ def run_chat_pipeline(
         "generate": generate,
         "settle": settle,
     }
+    if contextualizer is not None:
+        nodes["contextualize"] = contextualize
     graph = StateGraph(_State)
     for name, node in nodes.items():
         graph.add_node(name, node)

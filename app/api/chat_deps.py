@@ -12,6 +12,7 @@ raised by an earlier step means no later step ever runs.
             ready_settings          get_ready_chat_settings()
               chat_embedder         the lazy get_embedder() singleton (no model load here)
               chat_provider         one provider per request, closed in teardown
+                request_contextualizer None unless contextualization is enabled; same provider
 
 FastAPI resolves a dependency's own sub-dependencies before it reports body-schema errors, so
 authentication runs first: an unauthenticated caller gets 401 even with a malformed body, and
@@ -38,6 +39,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
@@ -55,6 +57,9 @@ from app.rag.chat_provider import ChatProvider
 from app.rag.chat_request_validation import QuestionValidationError, validate_question
 from app.rag.embedder import Embedder, get_embedder
 
+if TYPE_CHECKING:
+    from app.rag.chat_pipeline import Contextualizer
+
 __all__ = [
     "AskContext",
     "AskRequest",
@@ -67,6 +72,7 @@ __all__ = [
     "owned_ask",
     "owner_has_conversation",
     "ready_settings",
+    "request_contextualizer",
     "request_idempotency_key",
 ]
 
@@ -218,3 +224,20 @@ def chat_provider(
                 close()
             except Exception as exc:  # noqa: BLE001 - cleanup never changes the response
                 logger.error("chat provider close failed: %s", type(exc).__name__)
+
+
+def request_contextualizer(
+    settings: ChatSettings = Depends(ready_settings),  # noqa: B008
+    provider: ChatProvider = Depends(chat_provider),  # noqa: B008
+) -> Contextualizer | None:
+    """Step 7: the question contextualizer, or None while contextualization is disabled.
+
+    The step is imported only when enabled. It is given the request's own provider, the one
+    that generates the answer (FastAPI resolves ``chat_provider`` once per request). Its
+    activation checks are its own and are not caught here.
+    """
+    if settings.contextualization_enabled is not True:
+        return None
+    from app.rag.chat_contextualization_step import ContextualizationStep
+
+    return ContextualizationStep(provider, settings)

@@ -5,6 +5,10 @@ their own FastAPI app. Spies on the module's collaborators record which step ran
 order. Authentication and the database are real (documind_test); no Groq, no embedding model.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,15 +19,19 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import text
 
+from app.api import chat as chat_api
 from app.api import chat_deps
 from app.api.chat_errors import map_pipeline_outcome, map_registration_outcome
+from app.core import chat_config
 from app.core.chat_config import ChatConfigError, ChatSettings
 from app.core.chat_readiness import ChatTracingEnabledError
 from app.core.database import get_db
 from app.core.deps import bearer_scheme, get_current_user
+from app.core.rate_limit import limiter
 from app.models.conversation import Conversation
+from app.rag.chat_contextualization_step import ContextualizationStep
 from app.rag.chat_idempotency import canonical_request_sha256
-from app.rag.chat_pipeline import run_chat_pipeline
+from app.rag.chat_pipeline import PipelineOutcome, PipelineResult, run_chat_pipeline
 from app.rag.chat_request_registration import RegistrationOutcome, register_request
 from app.rag.embedder import Embedder, EmbedderConfig
 from tests.chat_fakes import ScriptedProvider
@@ -716,3 +724,150 @@ def test_pending_work_on_the_request_session_fails_the_request_before_anything_i
     assert spies.providers == []
     # The pending row was never flushed or committed by the hand-off.
     assert execute("SELECT count(*) FROM conversations").scalar_one() == 0
+
+
+# ---------- contextualizer (R5.3.4 Stage D) ----------
+#
+# No database: these tests also run with ``--noconftest``.
+
+STEP_MODULE = "app.rag.chat_contextualization_step"
+
+
+def enabled_settings(monkeypatch):
+    """Enabled settings, which exist only while the activation lock is patched open."""
+    monkeypatch.setattr(chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", True)
+    return ChatSettings(
+        groq_api_key=SecretStr("not-a-real-key"),
+        daily_token_limit=1_000_000,
+        model="m",
+        contextualization_enabled=True,
+    )
+
+
+def test_a_disabled_contextualizer_is_none_and_the_step_is_not_imported(monkeypatch):
+    # A None entry makes any import of the module raise.
+    monkeypatch.setitem(sys.modules, STEP_MODULE, None)
+    assert chat_deps.request_contextualizer(SETTINGS, FakeProvider()) is None
+
+
+def test_the_disabled_path_never_loads_the_step_in_a_fresh_interpreter():
+    program = f"""
+import sys
+from pydantic import SecretStr
+from app.api import chat, chat_deps
+from app.core.chat_config import ChatSettings
+
+settings = ChatSettings(
+    groq_api_key=SecretStr("not-a-real-key"), daily_token_limit=1_000_000, model="m"
+)
+print(chat_deps.request_contextualizer(settings, object()), {STEP_MODULE!r} in sys.modules)
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=Path(__file__).resolve().parents[1],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout.split() == ["None", "False"]
+
+
+def test_an_enabled_contextualizer_is_the_step_on_the_given_provider(monkeypatch):
+    settings = enabled_settings(monkeypatch)
+    provider = FakeProvider()
+    built = chat_deps.request_contextualizer(settings, provider)
+    assert type(built) is ContextualizationStep
+    assert built._provider is provider
+    assert built._settings is settings
+
+
+def test_the_activation_lock_is_closed_in_this_build():
+    assert chat_config.CONTEXTUALIZATION_ACTIVATION_APPROVED is False
+    with pytest.raises(ChatConfigError):
+        ChatSettings(
+            groq_api_key=SecretStr("not-a-real-key"),
+            daily_token_limit=1_000_000,
+            model="m",
+            contextualization_enabled=True,
+        )
+
+
+def test_settings_forced_to_enabled_are_still_refused_by_the_step():
+    forced = ChatSettings(
+        groq_api_key=SecretStr("not-a-real-key"),
+        daily_token_limit=1_000_000,
+        model="m",
+    )
+    object.__setattr__(forced, "contextualization_enabled", True)
+    with pytest.raises(ChatConfigError):
+        chat_deps.request_contextualizer(forced, FakeProvider())
+
+
+@pytest.fixture
+def route(monkeypatch):
+    """The real ask route; every earlier dependency and both services are replaced."""
+    app = FastAPI()
+    app.include_router(chat_api.router)
+    state = SimpleNamespace(providers=[], calls=[], settings=SETTINGS)
+
+    def make_provider(settings):
+        provider = FakeProvider()
+        state.providers.append(provider)
+        return provider
+
+    def pipeline(db, **kwargs):
+        state.calls.append(kwargs)
+        return PipelineResult(PipelineOutcome.IN_PROGRESS_ELSEWHERE)
+
+    app.dependency_overrides = {
+        chat_deps.owned_ask: lambda: chat_deps.AskContext(1, "q", None),
+        chat_deps.request_idempotency_key: lambda: "key-1",
+        chat_deps.ready_settings: lambda: state.settings,
+        chat_deps.chat_embedder: FakeEmbedder,
+        get_db: lambda: None,
+    }
+    monkeypatch.setattr(chat_deps, "create_chat_provider", make_provider)
+    monkeypatch.setattr(
+        chat_api,
+        "register_request",
+        lambda *a, **k: SimpleNamespace(
+            outcome=RegistrationOutcome.IN_PROGRESS_REPLAY, request_id=7
+        ),
+    )
+    monkeypatch.setattr(chat_api, "run_chat_pipeline", pipeline)
+    monkeypatch.setattr(chat_api, "_record", lambda *a: None)
+    monkeypatch.setattr(limiter, "enabled", False)
+    state.client = TestClient(app)
+    return state
+
+
+def test_the_route_passes_no_contextualizer_while_disabled(route):
+    response = route.client.post("/ask", json={"question": "q"})
+    assert response.status_code == 409
+    (call,) = route.calls
+    assert call["contextualizer"] is None
+    assert [call["provider"]] == route.providers
+    assert [p.closed for p in route.providers] == [1]
+
+
+def test_the_route_passes_the_step_built_on_the_generation_provider(route, monkeypatch):
+    route.settings = enabled_settings(monkeypatch)
+    response = route.client.post("/ask", json={"question": "q"})
+    assert response.status_code == 409
+    (call,) = route.calls
+    (provider,) = route.providers  # one provider for both uses
+    assert type(call["contextualizer"]) is ContextualizationStep
+    assert call["contextualizer"]._provider is provider
+    assert call["provider"] is provider
+    assert provider.closed == 1
+
+
+def test_the_route_passes_on_exactly_what_the_dependency_returns(route):
+    marker = object()
+    route.client.app.dependency_overrides[chat_deps.request_contextualizer] = lambda: (
+        marker
+    )
+    route.client.post("/ask", json={"question": "q"})
+    (call,) = route.calls
+    assert call["contextualizer"] is marker

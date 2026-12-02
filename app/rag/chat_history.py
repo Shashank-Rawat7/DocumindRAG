@@ -1,6 +1,7 @@
 """Bounded, owner-scoped read of a conversation's recent history (R4).
 
-Nothing calls this module yet: it is not wired into the chat pipeline or any prompt.
+Only the contextualization step (``chat_contextualization_step``) reads it. It is not used by the
+chat pipeline or the answer prompt.
 
 ``load_recent_turns`` reads the newest complete user/assistant turns of one conversation with a
 single SELECT, filtered on the conversation's owner. ``bound_history`` then trims those turns to

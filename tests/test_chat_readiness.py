@@ -18,21 +18,25 @@ from app.core.chat_readiness import (
     reset_chat_settings_cache,
     tracing_enabled_variables,
 )
+from app.core.config import Settings
 
 SECRET = "gsk_test_SECRET_value_0123456789"
 GOOD = {"CHAT_DAILY_TOKEN_LIMIT": "100000", "GROQ_API_KEY": SECRET}
 
 
 @pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    """No tracing variable, no chat variable and an empty cache around every test."""
+def clean(monkeypatch, tmp_path):
+    """No tracing variable, no chat variable, no .env and an empty cache around every test."""
     for name in (
         *TRACING_ENV_VARS,
         "CHAT_DAILY_TOKEN_LIMIT",
         "GROQ_API_KEY",
         "CHAT_MODEL",
+        "CHAT_CONTEXTUALIZATION_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
+    # No test creates this file, so Settings never reads the repository's .env here.
+    monkeypatch.setitem(Settings.model_config, "env_file", str(tmp_path / ".env"))
     reset_chat_settings_cache()
     yield
     reset_chat_settings_cache()

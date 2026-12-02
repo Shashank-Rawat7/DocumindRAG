@@ -30,6 +30,10 @@ States (request status + attempt history)
     S6  failed
     S7  succeeded
 
+Purposes (R5.2). A request may also hold one rewrite attempt. I1, I2 and I4 cover all rows;
+the states, I3, I5, I6 and I7 are about GENERATION attempts only, so a rewrite attempt in any
+status is neither a retry, a success nor a terminal result. A running rewrite is state S2.
+
 Invariants
     I1  attempt numbers are 1..n in order, with no gaps.
     I2  at most one attempt is running; it is the last one, and the request is in_progress.
@@ -47,6 +51,9 @@ Invariants
     I8  the request row agrees with its status (completed_at, error_code, message ids,
         conversation), and in the database the messages, citations and completion time agree
         with the request and its terminal attempt (``check_database``).
+
+    I9  at most one rewrite attempt, and it is the first attempt (``start_rewrite_attempt``
+        admits one only when the request has no attempt).
 
 Deliberately not asserted
     * A running attempt's llm_started_at: no schema rule fixes it, and both values are real
@@ -122,6 +129,7 @@ class AttemptRow:
     started: bool = False  # llm_started_at IS NOT NULL
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    purpose: str = "generation"
 
 
 @dataclass(frozen=True)
@@ -136,7 +144,7 @@ class RequestRow:
 
 @dataclass(frozen=True)
 class Violation:
-    invariant: str  # "I1".."I8", or "S" when the history fits no state
+    invariant: str  # "I1".."I9", or "S" when the history fits no state
     detail: str
 
 
@@ -218,6 +226,10 @@ def _check_attempt(a: AttemptRow) -> list[str]:
     return problems
 
 
+def _generation(attempts: list[AttemptRow]) -> list[AttemptRow]:
+    return [a for a in attempts if a.purpose == "generation"]
+
+
 def classify(request: RequestRow, attempts: list[AttemptRow]) -> str | None:
     """The state S1-S7 the history is in, or None when it is in none of them."""
     if request.status == "succeeded":
@@ -226,11 +238,12 @@ def classify(request: RequestRow, attempts: list[AttemptRow]) -> str | None:
         return "S6"
     if request.status != "in_progress":
         return None
-    if not attempts:
-        return "S1"
-    last = attempts[-1]
-    if last.status == "running":
+    if attempts and attempts[-1].status == "running":
         return "S2"
+    generation = _generation(attempts)
+    if not generation:
+        return "S1"
+    last = generation[-1]
     if last.status == RATE_LIMITED:
         return "S3"
     if last.status in UNSTARTED:
@@ -251,7 +264,8 @@ def _failed_code_problem(request: RequestRow, attempts: list[AttemptRow]) -> str
         return None  # I8 reports a failed request without a code
     if code not in VOCABULARY:
         return f"request error_code {code!r} is not in the frozen vocabulary"
-    last = attempts[-1] if attempts else None
+    generation = _generation(attempts)
+    last = generation[-1] if generation else None
     if last is not None and last.status in PAID and last.status != "succeeded":
         if code != last.error_code:
             return (
@@ -299,22 +313,30 @@ def check_history(request: RequestRow, attempts: list[AttemptRow]) -> list[Viola
                 f"attempt {attempt.number} is running on a {request.status} request",
             )
 
-    # I3 - the retry boundary, strictly over ALL attempts, not just the latest.
-    for attempt in attempts[:-1]:
+    # I9 - the one rewrite.
+    rewrites = [a for a in attempts if a.purpose == "rewrite"]
+    if len(rewrites) > 1:
+        add("I9", f"{len(rewrites)} rewrite attempts")
+    if rewrites and rewrites[0] is not attempts[0]:
+        add("I9", f"rewrite attempt {rewrites[0].number} is not the first attempt")
+    generation = _generation(attempts)
+
+    # I3 - the retry boundary, strictly over ALL generation attempts, not just the latest.
+    for attempt in generation[:-1]:
         if attempt.status not in RETRYABLE:
             add(
                 "I3",
                 f"attempt {attempt.number} ({attempt.status}) has a successor but is not retryable",
             )
-    limited = sum(1 for a in attempts if a.status == RATE_LIMITED)
+    limited = sum(1 for a in generation if a.status == RATE_LIMITED)
     if limited > MAX_RATE_LIMITED:
         add(
             "I3",
             f"{limited} rate_limited attempts exceed the cap of {MAX_RATE_LIMITED}",
         )
-    for index, attempt in enumerate(attempts):
+    for index, attempt in enumerate(generation):
         before = sum(
-            1 for earlier in attempts[:index] if earlier.status == RATE_LIMITED
+            1 for earlier in generation[:index] if earlier.status == RATE_LIMITED
         )
         if before >= MAX_RATE_LIMITED:
             add(
@@ -324,11 +346,11 @@ def check_history(request: RequestRow, attempts: list[AttemptRow]) -> list[Viola
             )
 
     # I5 - success and the succeeded attempt are one and the same fact.
-    succeeded = [a for a in attempts if a.status == "succeeded"]
+    succeeded = [a for a in generation if a.status == "succeeded"]
     if request.status == "succeeded":
         if len(succeeded) != 1:
             add("I5", f"succeeded request has {len(succeeded)} succeeded attempts")
-        elif succeeded[0] is not attempts[-1]:
+        elif succeeded[0] is not generation[-1]:
             add("I5", "the succeeded attempt is not the last attempt")
     elif succeeded:
         add("I5", f"{request.status} request has a succeeded attempt")
@@ -583,7 +605,7 @@ def load(request_id: int) -> tuple[RequestRow, list[AttemptRow]]:
         attempts = conn.execute(
             text(
                 "SELECT attempt_number, status, reserved_tokens, charged_tokens, error_code,"
-                " llm_started_at, prompt_tokens, completion_tokens"
+                " llm_started_at, prompt_tokens, completion_tokens, purpose"
                 " FROM chat_request_attempts WHERE request_id = :i ORDER BY attempt_number"
             ),
             {"i": request_id},
@@ -606,6 +628,7 @@ def load(request_id: int) -> tuple[RequestRow, list[AttemptRow]]:
             a.llm_started_at is not None,
             a.prompt_tokens,
             a.completion_tokens,
+            a.purpose,
         )
         for a in attempts
     ]

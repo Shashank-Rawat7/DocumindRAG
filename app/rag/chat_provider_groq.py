@@ -67,6 +67,7 @@ from app.rag.chat_provider import (
 GROQ_BASE_URL: Final = "https://api.groq.com"
 TEMPERATURE: Final = 0.2
 REASONING_EFFORT: Final = "low"
+MAX_REWRITE_COMPLETION_CAP: Final = 256
 
 READ_TIMEOUT_SECONDS: Final = PROVIDER_TIMEOUT_SECONDS
 CONNECT_TIMEOUT_SECONDS: Final = 3
@@ -138,6 +139,12 @@ def normalize_body(body: object) -> ProviderResult:
     return completed(content, usage)
 
 
+def _check_messages(system_message: object, user_message: object) -> None:
+    for text in (system_message, user_message):
+        if type(text) is not str or not text.strip():
+            raise ValueError("messages must be non-blank strings")
+
+
 class GroqChatProvider:
     """One non-streaming Groq chat completion per call; no retries."""
 
@@ -167,9 +174,33 @@ class GroqChatProvider:
         self._client.close()
 
     def generate(self, system_message: str, user_message: str) -> ProviderResult:
-        for text in (system_message, user_message):
-            if type(text) is not str or not text.strip():
-                raise ValueError("messages must be non-blank strings")
+        _check_messages(system_message, user_message)
+        return self._complete(system_message, user_message, MAX_COMPLETION_TOKENS)
+
+    def rewrite(
+        self,
+        system_message: str,
+        user_message: str,
+        *,
+        max_completion_tokens: int,
+    ) -> ProviderResult:
+        """One rewrite completion capped at ``max_completion_tokens`` (1 to 256)."""
+        _check_messages(system_message, user_message)
+        # type() rather than isinstance(): bool is a subclass of int.
+        if (
+            type(max_completion_tokens) is not int
+            or not 1 <= max_completion_tokens <= MAX_REWRITE_COMPLETION_CAP
+        ):
+            raise ValueError(
+                "max_completion_tokens must be an int from 1 to "
+                f"{MAX_REWRITE_COMPLETION_CAP}"
+            )
+        return self._complete(system_message, user_message, max_completion_tokens)
+
+    def _complete(
+        self, system_message: str, user_message: str, max_completion_tokens: int
+    ) -> ProviderResult:
+        """Send one request and classify it. Callers validate the arguments first."""
         try:
             raw: Any = self._client.chat.completions.with_raw_response.create(
                 model=self._model,
@@ -178,7 +209,7 @@ class GroqChatProvider:
                     {"role": "user", "content": user_message},
                 ],
                 temperature=TEMPERATURE,
-                max_completion_tokens=MAX_COMPLETION_TOKENS,
+                max_completion_tokens=max_completion_tokens,
                 reasoning_effort=REASONING_EFFORT,
                 stream=False,
             )

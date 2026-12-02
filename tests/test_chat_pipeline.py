@@ -5,19 +5,35 @@ is checked against the rows it must leave behind (attempt status, charge, reques
 messages), and each test pins that exactly one settlement path ran.
 """
 
+import ast
+import contextlib
 import hashlib
+import inspect
 import logging
+import os
+import subprocess
+import sys
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import event, select
+from sqlalchemy import create_engine, event, select
+from sqlalchemy import text as sql_text
+from sqlalchemy.orm import Session
 
+import app.rag.chat_contextualization_step as step
 import app.rag.chat_pipeline as pipeline
+from app.api.chat_errors import map_pipeline_outcome
+from app.core import chat_config
 from app.core.chat_config import ChatSettings
 from app.core.database import SessionLocal
 from app.rag import chat_error_codes as codes
 from app.rag.chat_attempt_lifecycle import TransitionOutcome
+from app.rag.chat_attempt_start import AttemptStartOutcome
+from app.rag.chat_contextualize import ContextStatus, Contextualization
 from app.rag.chat_pipeline import (
     FailureKind,
     PipelineArgumentError,
@@ -36,7 +52,12 @@ from app.rag.chat_provider import (
     uncertain,
     unusable,
 )
-from app.rag.chat_request_finalization import PublishOutcome, PublishResult
+from app.rag.chat_request_finalization import (
+    FailOutcome,
+    PublishOutcome,
+    PublishResult,
+)
+from app.rag.chat_request_registration import RegistrationOutcome, register_request
 from app.rag.embedder import (
     EmbedderUnavailableError,
     EmbeddingInputError,
@@ -147,6 +168,8 @@ invalid_history_by_design = pytest.mark.invalid_history_by_design
 def _every_history_is_legal_afterwards(request):
     """After every test, every request's complete history satisfies S1-S7 and I1-I8."""
     yield
+    if "stage_c" in request.fixturenames:
+        return  # every database service is faked: there is no history to observe
     if request.node.get_closest_marker("invalid_history_by_design") is None:
         assert_every_request_valid()
 
@@ -1460,3 +1483,861 @@ def test_a_crash_during_generation_is_recovered_without_a_second_generation(
         run(owner, rid, ScriptedProvider([])).outcome
         is PipelineOutcome.REPLAYED_FAILURE
     )
+
+
+# ---------------------------------------------------------------- contextualization (Stage C)
+#
+# None of these tests touches a database: every service the pipeline calls is faked, so they
+# also run with ``--noconftest``.
+
+REWRITE = "What does chunk number 0 say about indexing?"
+CONTEXT_MODULES = (
+    "app.rag.chat_contextualization_step",
+    "app.rag.chat_contextualize",
+    "app.rag.chat_history",
+    "app.rag.chat_rewrite_accounting",
+)
+APP_ROOT = Path(pipeline.__file__).resolve().parents[1]
+
+
+class FakeDb:
+    def __init__(self):
+        self.open = False
+        self.rollbacks = 0
+
+    def in_transaction(self):
+        return self.open
+
+    @contextlib.contextmanager
+    def begin(self):
+        assert not self.open
+        self.open = True
+        try:
+            yield
+        finally:
+            self.open = False
+
+    def rollback(self):
+        self.rollbacks += 1
+        self.open = False
+
+
+class StageC:
+    """The pipeline's services replaced by recorders; one successful generation by default."""
+
+    def __init__(self, monkeypatch):
+        self.db = FakeDb()
+        self.recoveries = [RecoveryResult(RecoveryOutcome.PROCEED)]
+        self.calls = []  # service names, in order
+        self.prompted = []
+        self.published = []
+        self.failed = []
+        self.chunks = ()
+        self.embedder = FakeEmbedder()
+        self.provider = ScriptedProvider([completed("An answer.", USAGE)])
+        for name in (
+            "recover_request",
+            "retrieve_chunks",
+            "build_prompt",
+            "start_attempt",
+            "mark_llm_started",
+            "publish_success",
+            "fail_request",
+        ):
+            monkeypatch.setattr(pipeline, name, getattr(self, name))
+
+    def recover_request(self, db, owner_id, request_id):
+        self.calls.append("recover")
+        return self.recoveries.pop(0)
+
+    def retrieve_chunks(self, db, **kwargs):
+        self.calls.append("retrieve")
+        return self.chunks
+
+    def build_prompt(self, question, chunks):
+        self.calls.append("prompt")
+        self.prompted.append(question)
+        return SimpleNamespace(
+            system_message="system",
+            user_message=question,
+            reservation_tokens=100,
+            sources=(),
+        )
+
+    def start_attempt(self, db, owner_id, request_id, **kwargs):
+        self.calls.append("start")
+        return SimpleNamespace(outcome=AttemptStartOutcome.STARTED, attempt_id=11)
+
+    def mark_llm_started(self, db, attempt_id):
+        self.calls.append("mark")
+        return TransitionOutcome.APPLIED
+
+    def publish_success(self, db, owner_id, request_id, attempt_id, **kwargs):
+        self.calls.append("publish")
+        self.published.append(kwargs)
+        return SimpleNamespace(outcome=P.PUBLISHED)
+
+    def fail_request(self, db, owner_id, request_id, code):
+        self.calls.append("fail")
+        self.failed.append(code)
+        return SimpleNamespace(outcome=FailOutcome.FAILED)
+
+    def run(self, contextualizer=None, question=QUESTION, db=None):
+        return run_chat_pipeline(
+            db if db is not None else self.db,
+            owner_id=1,
+            request_id=2,
+            question=question,
+            provider=self.provider,
+            settings=SETTINGS,
+            embedder=self.embedder,
+            sleep=lambda s: None,
+            contextualizer=contextualizer,
+        )
+
+    def assert_nothing_after_recovery(self):
+        assert set(self.calls) <= {"recover"}
+        assert self.embedder.calls == []
+        assert self.provider.calls == []
+
+
+@pytest.fixture
+def stage_c(monkeypatch):
+    return StageC(monkeypatch)
+
+
+class Contextualizer:
+    def __init__(self, answer, effect=None):
+        self.answer = answer
+        self.effect = effect
+        self.calls = []
+
+    def __call__(self, db, **kwargs):
+        self.calls.append((db, kwargs, db.in_transaction()))
+        if self.effect is not None:
+            self.effect(db)
+        return self.answer
+
+
+def use_original(question=QUESTION):
+    return step.ContextDecision(
+        step.ContextAction.USE_ORIGINAL,
+        step.ContextReason.PLAN_FALLBACK,
+        original_question=question,
+    )
+
+
+def use_rewrite(question=QUESTION):
+    return step.ContextDecision(
+        step.ContextAction.USE_REWRITE,
+        step.ContextReason.REWRITE_ACCEPTED,
+        rewrite=Contextualization(ContextStatus.REWRITTEN, question, REWRITE),
+    )
+
+
+def stop(reason):
+    kind = step._REASON_RULES[reason][1]
+    return step.ContextDecision(step.ContextAction.STOP, reason, stop_kind=kind)
+
+
+def finalized():
+    return stop(step.ContextReason.REQUEST_NOT_IN_PROGRESS)
+
+
+STOP_REASONS = [
+    reason
+    for reason, (action, _) in step._REASON_RULES.items()
+    if action is step.ContextAction.STOP
+]
+
+
+@pytest.mark.parametrize(
+    ("decide", "query"),
+    [(None, QUESTION), (use_original, QUESTION), (use_rewrite, REWRITE)],
+    ids=["absent", "use_original", "use_rewrite"],
+)
+def test_the_chosen_query_is_retrieved_and_prompted_and_the_question_stored(
+    stage_c, decide, query
+):
+    contextualizer = None if decide is None else Contextualizer(decide())
+    result = stage_c.run(contextualizer)
+    assert result.outcome is PipelineOutcome.ANSWERED
+    assert stage_c.embedder.calls == [query]
+    assert stage_c.prompted == [query]
+    assert [row["user_content"] for row in stage_c.published] == [QUESTION]
+    assert stage_c.calls == [
+        "recover",
+        "retrieve",
+        "prompt",
+        "start",
+        "mark",
+        "publish",
+    ]
+    if contextualizer is not None:
+        expected = {"owner_id": 1, "request_id": 2, "question": QUESTION}
+        assert contextualizer.calls == [(stage_c.db, expected, False)]
+
+
+def test_the_contextualizer_defaults_to_none(stage_c):
+    parameter = inspect.signature(run_chat_pipeline).parameters["contextualizer"]
+    assert parameter.default is None
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.parametrize("reason", STOP_REASONS, ids=lambda r: r.name)
+def test_every_stop_reason_ends_before_preparation(stage_c, reason):
+    decision = stop(reason)
+    expected = {
+        step.StopKind.NOT_FOUND: PipelineOutcome.NOT_FOUND,
+        step.StopKind.FINALIZED: PipelineOutcome.REPLAYED_FAILURE,
+        step.StopKind.RUNNING_ELSEWHERE: PipelineOutcome.IN_PROGRESS_ELSEWHERE,
+        step.StopKind.HALTED: PipelineOutcome.STOPPED,
+    }[decision.stop_kind]
+    is_finalized = decision.stop_kind is step.StopKind.FINALIZED
+    if is_finalized:
+        stage_c.recoveries.append(
+            RecoveryResult(RecoveryOutcome.REPLAY_FAILED, error_code=codes.NO_CONTEXT)
+        )
+    result = stage_c.run(Contextualizer(decision))
+    assert result.outcome is expected
+    assert stage_c.calls == ["recover"] * (2 if is_finalized else 1)
+    stage_c.assert_nothing_after_recovery()
+    assert stage_c.published == [] and stage_c.failed == []
+
+
+STORED = SimpleNamespace(status="stored")
+
+
+@pytest.mark.parametrize(
+    ("recovered", "expected"),
+    [
+        (
+            RecoveryResult(RecoveryOutcome.REPLAY_SUCCEEDED, request=STORED),
+            pipeline.PipelineResult(PipelineOutcome.REPLAYED_SUCCESS, request=STORED),
+        ),
+        (
+            RecoveryResult(
+                RecoveryOutcome.REPLAY_FAILED,
+                request=STORED,
+                error_code=codes.NO_CONTEXT,
+            ),
+            pipeline.PipelineResult(
+                PipelineOutcome.REPLAYED_FAILURE,
+                request=STORED,
+                error_code=codes.NO_CONTEXT,
+            ),
+        ),
+        (
+            RecoveryResult(RecoveryOutcome.FINALIZED, error_code=codes.INTERNAL_ERROR),
+            pipeline.PipelineResult(
+                PipelineOutcome.FAILED, error_code=codes.INTERNAL_ERROR
+            ),
+        ),
+        (
+            RecoveryResult(RecoveryOutcome.NOT_FOUND),
+            pipeline.PipelineResult(PipelineOutcome.NOT_FOUND),
+        ),
+        (
+            RecoveryResult(RecoveryOutcome.IN_PROGRESS_ELSEWHERE),
+            pipeline.PipelineResult(PipelineOutcome.IN_PROGRESS_ELSEWHERE),
+        ),
+        (
+            RecoveryResult(RecoveryOutcome.PROCEED),
+            pipeline.PipelineResult(PipelineOutcome.INCONSISTENT),
+        ),
+        (
+            RecoveryResult(RecoveryOutcome.INCONSISTENT),
+            pipeline.PipelineResult(PipelineOutcome.INCONSISTENT),
+        ),
+    ],
+    ids=lambda value: getattr(value.outcome, "name", None),
+)
+def test_a_finalized_decision_reports_only_what_recovery_says(
+    stage_c, recovered, expected
+):
+    stage_c.recoveries.append(recovered)
+    assert stage_c.run(Contextualizer(finalized())) == expected
+    assert stage_c.calls == ["recover", "recover"]
+    stage_c.assert_nothing_after_recovery()
+
+
+def tampered(build, **changes):
+    decision = build()
+    for name, value in changes.items():
+        object.__setattr__(decision, name, value)
+    return decision
+
+
+def tampered_rewrite(**changes):
+    decision = use_rewrite()
+    for name, value in changes.items():
+        object.__setattr__(decision.rewrite, name, value)
+    return decision
+
+
+class TextSubclass(str):
+    pass
+
+
+# Enums of this file's own: the contract is the members' values, not their classes.
+Action = Enum("Action", {"A": "use_original", "B": "use_rewrite", "C": "stop"})
+Status = Enum("Status", {"A": "rewritten", "B": "unchanged"})
+Kind = Enum(
+    "Kind",
+    {"A": "not_found", "B": "finalized", "C": "running_elsewhere", "D": "halted"},
+)
+Unknown = Enum("Unknown", {"A": "proceed"})
+NotText = Enum("NotText", {"A": 1})
+DECISION_FIELDS = ("action", "original_question", "rewrite", "stop_kind", "query")
+REWRITE_FIELDS = ("status", "original_question", "query")
+
+
+def shaped_original(**changes):
+    values = {
+        "action": Action.A,
+        "original_question": QUESTION,
+        "rewrite": None,
+        "stop_kind": None,
+        "query": QUESTION,
+    }
+    return SimpleNamespace(**{**values, **changes})
+
+
+def shaped_rewrite(rewrite_changes=None, **changes):
+    rewrite = {"status": Status.A, "original_question": QUESTION, "query": REWRITE}
+    rewrite.update(rewrite_changes or {})
+    values = {
+        "action": Action.B,
+        "original_question": None,
+        "rewrite": SimpleNamespace(**rewrite),
+        "stop_kind": None,
+        "query": rewrite["query"],
+    }
+    return SimpleNamespace(**{**values, **changes})
+
+
+def shaped_stop(**changes):
+    values = {
+        "action": Action.C,
+        "original_question": None,
+        "rewrite": None,
+        "stop_kind": Kind.D,
+        "query": None,
+    }
+    return SimpleNamespace(**{**values, **changes})
+
+
+def without(decision, name):
+    delattr(decision, name)
+    return decision
+
+
+def without_rewrite_field(name):
+    decision = shaped_rewrite()
+    delattr(decision.rewrite, name)
+    return decision
+
+
+class FailingQuery:
+    action = Action.A
+    original_question = QUESTION
+    rewrite = None
+    stop_kind = None
+
+    @property
+    def query(self):
+        raise RuntimeError(SECRET_EXC)
+
+
+INVALID_DECISIONS = {
+    "none": lambda: None,
+    "text": lambda: "use_original",
+    "mapping": lambda: vars(shaped_original()),
+    "empty_object": lambda: SimpleNamespace(),
+    "failing_attribute": FailingQuery,
+    # action
+    "action_none": lambda: shaped_original(action=None),
+    "action_text": lambda: shaped_original(action="use_original"),
+    "action_unknown": lambda: shaped_original(action=Unknown.A),
+    "action_not_text": lambda: shaped_original(action=NotText.A),
+    "real_action_text": lambda: tampered(use_original, action="use_original"),
+    # USE_ORIGINAL
+    "original_missing": lambda: tampered(use_original, original_question=None),
+    "original_empty": lambda: shaped_original(original_question="", query=""),
+    "original_subclass": lambda: shaped_original(
+        original_question=TextSubclass(QUESTION)
+    ),
+    "original_of_another_question": lambda: use_original("Another question?"),
+    "original_query_missing": lambda: shaped_original(query=None),
+    "original_query_differs": lambda: shaped_original(query=REWRITE),
+    "original_query_subclass": lambda: shaped_original(query=TextSubclass(QUESTION)),
+    "original_with_rewrite": lambda: shaped_original(rewrite=shaped_rewrite().rewrite),
+    "original_with_stop_kind": lambda: shaped_original(stop_kind=Kind.D),
+    # USE_REWRITE
+    "rewrite_missing": lambda: shaped_rewrite(rewrite=None),
+    "rewrite_with_original": lambda: shaped_rewrite(original_question=QUESTION),
+    "rewrite_with_stop_kind": lambda: shaped_rewrite(stop_kind=Kind.D),
+    "rewrite_of_another_question": lambda: use_rewrite("Another question?"),
+    "rewrite_source_missing": lambda: shaped_rewrite({"original_question": None}),
+    "rewrite_status_none": lambda: shaped_rewrite({"status": None}),
+    "rewrite_status_text": lambda: shaped_rewrite({"status": "rewritten"}),
+    "rewrite_not_rewritten": lambda: shaped_rewrite({"status": Status.B}),
+    "real_rewrite_not_rewritten": lambda: tampered_rewrite(
+        status=ContextStatus.UNCHANGED
+    ),
+    "rewrite_query_none": lambda: shaped_rewrite({"query": None}),
+    "rewrite_query_empty": lambda: shaped_rewrite({"query": ""}),
+    "rewrite_query_blank": lambda: shaped_rewrite({"query": " \n\t"}),
+    "rewrite_query_nul": lambda: shaped_rewrite({"query": "bad \x00 nul"}),
+    "rewrite_query_surrogate": lambda: shaped_rewrite({"query": "bad \ud800"}),
+    "rewrite_query_bytes": lambda: shaped_rewrite({"query": REWRITE.encode()}),
+    "rewrite_query_is_the_original": lambda: shaped_rewrite({"query": QUESTION}),
+    "decision_query_none": lambda: shaped_rewrite(query=None),
+    "decision_query_is_the_original": lambda: shaped_rewrite(query=QUESTION),
+    "decision_query_differs": lambda: shaped_rewrite(query="Something else?"),
+    "decision_query_subclass": lambda: shaped_rewrite(query=TextSubclass(REWRITE)),
+    # STOP
+    "stop_kind_none": lambda: shaped_stop(stop_kind=None),
+    "stop_kind_text": lambda: shaped_stop(stop_kind="halted"),
+    "stop_kind_unknown": lambda: shaped_stop(stop_kind=Unknown.A),
+    "stop_with_original": lambda: shaped_stop(original_question=QUESTION),
+    "stop_with_rewrite": lambda: shaped_stop(rewrite=shaped_rewrite().rewrite),
+    "stop_with_query": lambda: shaped_stop(query=QUESTION),
+    # every required attribute, for every action
+    **{
+        f"{build.__name__}_without_{name}": (
+            lambda build=build, name=name: without(build(), name)
+        )
+        for build in (shaped_original, shaped_rewrite, shaped_stop)
+        for name in DECISION_FIELDS
+    },
+    **{
+        f"rewrite_object_without_{name}": (
+            lambda name=name: without_rewrite_field(name)
+        )
+        for name in REWRITE_FIELDS
+    },
+}
+
+
+@pytest.mark.parametrize("name", INVALID_DECISIONS)
+def test_an_invalid_decision_fails_closed(stage_c, caplog, name):
+    contextualizer = Contextualizer(INVALID_DECISIONS[name]())
+    result = stage_c.run(contextualizer)
+    assert result == pipeline.PipelineResult(PipelineOutcome.INCONSISTENT)
+    assert stage_c.calls == ["recover"]
+    stage_c.assert_nothing_after_recovery()
+    assert stage_c.published == [] and stage_c.failed == []
+    assert len(contextualizer.calls) == 1
+    for secret in (QUESTION, REWRITE, SECRET_EXC):
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("build", "outcome", "queries"),
+    [
+        (shaped_original, PipelineOutcome.ANSWERED, [QUESTION]),
+        (shaped_rewrite, PipelineOutcome.ANSWERED, [REWRITE]),
+        (shaped_stop, PipelineOutcome.STOPPED, []),
+        (
+            lambda: shaped_stop(stop_kind=Kind.A),
+            PipelineOutcome.NOT_FOUND,
+            [],
+        ),
+        (
+            lambda: shaped_stop(stop_kind=Kind.C),
+            PipelineOutcome.IN_PROGRESS_ELSEWHERE,
+            [],
+        ),
+    ],
+    ids=["use_original", "use_rewrite", "halted", "not_found", "running_elsewhere"],
+)
+def test_any_object_that_satisfies_the_contract_is_accepted(
+    stage_c, build, outcome, queries
+):
+    assert stage_c.run(Contextualizer(build())).outcome is outcome
+    assert stage_c.embedder.calls == stage_c.prompted == queries
+
+
+def test_a_conforming_finalized_decision_runs_recovery_again(stage_c):
+    stage_c.recoveries.append(RecoveryResult(RecoveryOutcome.PROCEED))
+    result = stage_c.run(Contextualizer(shaped_stop(stop_kind=Kind.B)))
+    assert result.outcome is PipelineOutcome.INCONSISTENT
+    assert stage_c.calls == ["recover", "recover"]
+    stage_c.assert_nothing_after_recovery()
+
+
+def test_the_step_and_the_pipeline_share_one_vocabulary(stage_c):
+    # Drift guard: a value added or renamed in the step must be decided on in the pipeline.
+    assert {member.value for member in step.ContextAction} == {
+        pipeline._USE_ORIGINAL,
+        pipeline._USE_REWRITE,
+        pipeline._STOP,
+    }
+    assert {member.value for member in step.StopKind} == {
+        pipeline._STOP_FINALIZED,
+        pipeline._STOP_NOT_FOUND,
+        pipeline._STOP_RUNNING_ELSEWHERE,
+        pipeline._STOP_HALTED,
+    }
+    assert ContextStatus.REWRITTEN.value == pipeline._REWRITTEN
+
+
+def test_a_contextualizer_error_propagates_and_nothing_goes_on(stage_c):
+    def explode(db):
+        raise RuntimeError(SECRET_EXC)
+
+    with pytest.raises(RuntimeError):
+        stage_c.run(Contextualizer(use_original(), effect=explode))
+    stage_c.assert_nothing_after_recovery()
+    assert stage_c.failed == []
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [outcome for outcome in RecoveryOutcome if outcome is not RecoveryOutcome.PROCEED],
+    ids=lambda o: o.name,
+)
+def test_a_request_recovery_ends_is_never_contextualized(stage_c, terminal):
+    stage_c.recoveries = [RecoveryResult(terminal)]
+    contextualizer = Contextualizer(use_original())
+    stage_c.run(contextualizer)
+    assert contextualizer.calls == []
+    stage_c.assert_nothing_after_recovery()
+
+
+def test_an_unstorable_question_is_not_contextualized(stage_c):
+    contextualizer = Contextualizer(use_original())
+    result = stage_c.run(contextualizer, question="   ")
+    assert contextualizer.calls == []
+    assert result.outcome is PipelineOutcome.FAILED
+    assert result.failure_kind is FailureKind.INVALID_INPUT
+    assert stage_c.calls == ["recover", "fail"]
+
+
+def test_a_rewrite_that_finds_no_context_is_not_retried_with_the_original(
+    stage_c, monkeypatch
+):
+    def nothing_usable(question, chunks):
+        stage_c.prompted.append(question)
+        raise pipeline.NoUsableContextError("none")
+
+    monkeypatch.setattr(pipeline, "build_prompt", nothing_usable)
+    result = stage_c.run(Contextualizer(use_rewrite()))
+    assert result.error_code == codes.NO_CONTEXT
+    assert stage_c.embedder.calls == stage_c.prompted == [REWRITE]
+    assert stage_c.provider.calls == []
+
+
+def test_a_429_retry_does_not_contextualize_again(stage_c, monkeypatch):
+    monkeypatch.setattr(
+        pipeline, "mark_rate_limited", lambda *a: TransitionOutcome.APPLIED
+    )
+    stage_c.provider = ScriptedProvider(
+        [rate_limited(0), completed("An answer.", USAGE)]
+    )
+    contextualizer = Contextualizer(use_rewrite())
+    assert stage_c.run(contextualizer).outcome is PipelineOutcome.ANSWERED
+    assert len(contextualizer.calls) == 1
+    assert [user for _, user in stage_c.provider.calls] == [REWRITE, REWRITE]
+
+
+def test_the_contextualizer_is_not_called_inside_a_transaction(stage_c):
+    def leave_open(db, owner_id, request_id):
+        stage_c.db.open = True
+        return RecoveryResult(RecoveryOutcome.PROCEED)
+
+    contextualizer = Contextualizer(use_original())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pipeline, "recover_request", leave_open)
+        result = stage_c.run(contextualizer)
+    assert result.outcome is PipelineOutcome.STOPPED
+    assert contextualizer.calls == []
+    assert stage_c.db.open and stage_c.db.rollbacks == 0  # nothing discarded
+    stage_c.assert_nothing_after_recovery()
+
+
+def test_a_transaction_the_contextualizer_leaves_open_stops_the_request(stage_c):
+    def open_one(db):
+        db.open = True
+
+    result = stage_c.run(Contextualizer(use_original(), effect=open_one))
+    assert result.outcome is PipelineOutcome.STOPPED
+    assert stage_c.db.rollbacks == 1 and not stage_c.db.open
+    stage_c.assert_nothing_after_recovery()
+
+
+def test_a_contextualizer_that_raises_in_a_transaction_has_it_rolled_back(stage_c):
+    error = RuntimeError(SECRET_EXC)
+
+    def open_then_raise(db):
+        db.execute(sql_text("SELECT 1"))
+        assert db.in_transaction()
+        raise error
+
+    engine = create_engine("sqlite://")
+    with Session(engine) as db:
+        with pytest.raises(RuntimeError) as caught:
+            stage_c.run(Contextualizer(use_original(), effect=open_then_raise), db=db)
+        assert caught.value is error
+        assert not db.in_transaction()
+    engine.dispose()
+    stage_c.assert_nothing_after_recovery()
+    assert stage_c.failed == []
+
+
+def test_a_caller_transaction_is_refused_and_its_work_kept(stage_c):
+    engine = create_engine("sqlite://")
+    contextualizer = Contextualizer(use_original())
+    with Session(engine) as db:
+        db.execute(sql_text("CREATE TABLE work (n INTEGER)"))
+        db.execute(sql_text("INSERT INTO work VALUES (1)"))
+        with pytest.raises(PipelineArgumentError):
+            stage_c.run(contextualizer, db=db)
+        assert db.in_transaction()
+        assert db.execute(sql_text("SELECT n FROM work")).scalar_one() == 1
+    engine.dispose()
+    assert contextualizer.calls == [] and stage_c.calls == []
+
+
+def imported_names(path):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            yield node.module or ""
+            yield from (f"{node.module}.{alias.name}" for alias in node.names)
+
+
+# The boundary: the pipeline owns the decision contract and depends on no contextualization
+# module, whether by import statement or by looking one up while running.
+DYNAMIC_LOOKUPS = {
+    "__import__",
+    "import_module",
+    "importlib",
+    "modules",
+    "sys",
+    "globals",
+    "eval",
+    "exec",
+}
+
+
+def boundary_violations(source):
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+            names += [f"{node.module}.{alias.name}" for alias in node.names]
+        else:
+            names = []
+        found += [n for n in names if n.startswith(CONTEXT_MODULES)]
+        found += [n for n in names if n.split(".")[0] in DYNAMIC_LOOKUPS]
+        if isinstance(node, ast.Name) and node.id in DYNAMIC_LOOKUPS:
+            found.append(node.id)
+        if isinstance(node, ast.Attribute) and node.attr in DYNAMIC_LOOKUPS:
+            found.append(node.attr)
+        # A module path held as text is how a lookup by name would be written.
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found += [m for m in CONTEXT_MODULES if node.value.strip() == m]
+    return found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import app.rag.chat_contextualization_step",
+        "from app.rag import chat_contextualize",
+        "def f():\n    from app.rag.chat_history import HistoryTurn",
+        "import sys\nsys.modules.get('x')",
+        "from sys import modules",
+        "import importlib",
+        "__import__('x')",
+        "NAME = 'app.rag.chat_contextualization_step'",
+    ],
+)
+def test_the_boundary_check_sees_each_kind_of_dependency(stage_c, source):
+    assert boundary_violations(source)
+
+
+def test_the_pipeline_has_no_contextualization_dependency(stage_c):
+    path = Path(pipeline.__file__)
+    assert boundary_violations(path.read_text(encoding="utf-8-sig")) == []
+    program = (
+        "import sys, app.rag.chat_pipeline;"
+        f"print([m for m in {CONTEXT_MODULES!r} if m in sys.modules])"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=APP_ROOT.parent,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout.strip() == "[]"
+
+
+def pipeline_calls(relative):
+    tree = ast.parse((APP_ROOT / relative).read_text(encoding="utf-8-sig"))
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", getattr(node.func, "attr", None))
+        == "run_chat_pipeline"
+    ]
+
+
+def imports_no_contextualization(relative):
+    names = imported_names(APP_ROOT / relative)
+    return not [name for name in names if name.startswith(CONTEXT_MODULES)]
+
+
+def test_the_smoke_cli_passes_no_contextualizer(stage_c):
+    calls = pipeline_calls("rag/chat_smoke_cli.py")
+    assert calls
+    for call in calls:
+        keywords = [keyword.arg for keyword in call.keywords]
+        # None would be a ** expansion, which could carry one unseen.
+        assert None not in keywords and "contextualizer" not in keywords
+    assert imports_no_contextualization("rag/chat_smoke_cli.py")
+
+
+def test_the_api_passes_only_its_dependencys_contextualizer(stage_c):
+    (call,) = pipeline_calls("api/chat.py")
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    assert None not in keywords
+    value = keywords["contextualizer"]
+    assert isinstance(value, ast.Name) and value.id == "contextualizer"
+    # The route builds nothing itself: app/api/chat_deps.py decides.
+    assert imports_no_contextualization("api/chat.py")
+
+
+# ------------------------------------------- the real contextualization step, real database
+
+
+class RewritingProvider(ScriptedProvider):
+    """A ``ScriptedProvider`` that also answers, and records, every rewrite call."""
+
+    def __init__(self, rewrite_result, script):
+        super().__init__(script)
+        self._rewrite_result = rewrite_result
+        self.rewrite_calls = []
+
+    def rewrite(self, system_message, user_message, *, max_completion_tokens):
+        self.rewrite_calls.append((system_message, user_message))
+        return self._rewrite_result
+
+
+def test_a_halted_rewrite_recovers_on_the_same_key_with_the_original_question(
+    owner, world, monkeypatch, caplog
+):
+    follow_up = "And what does the next one say?"
+
+    def register(key, question_hash, conversation_id):
+        with SessionLocal() as db:
+            return register_request(
+                db, owner, key, question_hash, conversation_id=conversation_id
+            )
+
+    # A first exchange, published by the pipeline itself, gives the follow-up its history.
+    first = register("first-key", "a" * 64, None)
+    published = run(
+        owner, first.request_id, ScriptedProvider([completed("First answer.", USAGE)])
+    )
+    assert published.outcome is PipelineOutcome.ANSWERED
+    conversation_id = published.published.conversation_id
+
+    # Activation is patched open for this test only.
+    monkeypatch.setattr(chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", True)
+    settings = ChatSettings(
+        groq_api_key=SecretStr("not-a-real-key"),
+        daily_token_limit=10_000_000,
+        model="m",
+        contextualization_enabled=True,
+    )
+    provider = RewritingProvider(
+        completed("What does chunk number 1 say?", USAGE),
+        [completed("Second answer.", USAGE)],
+    )
+    contextualizer = step.ContextualizationStep(provider, settings)
+    embedder = FakeEmbedder()
+    registered = register("follow-up-key", "b" * 64, conversation_id)
+    assert registered.outcome is RegistrationOutcome.CREATED
+    rid = registered.request_id
+
+    def ask():
+        return run(
+            owner,
+            rid,
+            provider,
+            embedder,
+            question=follow_up,
+            settings=settings,
+            contextualizer=contextualizer,
+        )
+
+    def retry_with_the_same_key():
+        again = register("follow-up-key", "b" * 64, conversation_id)
+        assert again.outcome is RegistrationOutcome.IN_PROGRESS_REPLAY
+        assert again.request_id == rid
+        return ask()
+
+    def attempts():
+        return rows(
+            "SELECT id, purpose, status, reserved_tokens, charged_tokens, llm_started_at"
+            " FROM chat_request_attempts WHERE request_id = :r ORDER BY attempt_number",
+            r=rid,
+        )
+
+    # 1. The provider answers the rewrite, but settling it fails: the step halts.
+    def broken_settlement(*args, **kwargs):
+        raise RuntimeError(SECRET_EXC)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(step, "settle_rewrite", broken_settlement)
+        halted = ask()
+    assert halted.outcome is PipelineOutcome.STOPPED
+    assert map_pipeline_outcome(halted.outcome).status_code == 500
+    assert request_row(rid).status == "in_progress"
+    (rewrite,) = attempts()
+    assert (rewrite.purpose, rewrite.status) == ("rewrite", "running")
+    assert rewrite.llm_started_at is not None and rewrite.charged_tokens is None
+    assert len(provider.rewrite_calls) == 1
+    assert QUESTION in provider.rewrite_calls[0][1]  # planned from the real history
+    assert provider.calls == [] and embedder.calls == []
+
+    # 2. While the lease is live the same key is only told the request is in progress.
+    before = snapshot()
+    waiting = retry_with_the_same_key()
+    assert waiting.outcome is PipelineOutcome.IN_PROGRESS_ELSEWHERE
+    assert map_pipeline_outcome(waiting.outcome).status_code == 409
+    assert snapshot() == before
+    assert len(provider.rewrite_calls) == 1
+    assert provider.calls == [] and embedder.calls == []
+
+    # 3. After expiry recovery settles the rewrite; generation uses the original question.
+    expire_lease(rewrite.id)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=step.__name__):
+        answered = retry_with_the_same_key()
+    assert answered.outcome is PipelineOutcome.ANSWERED
+    assert "outcome=REWRITE_ALREADY_ATTEMPTED" in caplog.text
+    assert SECRET_EXC not in caplog.text
+    assert len(provider.rewrite_calls) == 1  # no second rewrite
+    assert embedder.calls == [follow_up]
+    assert len(provider.calls) == 1 and follow_up in provider.calls[0][1]
+    settled, generation = attempts()
+    assert (settled.purpose, settled.status) == ("rewrite", "uncertain")
+    assert settled.charged_tokens == settled.reserved_tokens
+    assert (generation.purpose, generation.status) == ("generation", "succeeded")
+    assert request_row(rid).status == "succeeded"
+    asked = rows(
+        "SELECT content FROM messages WHERE conversation_id = :c AND role = 'user'"
+        " ORDER BY seq",
+        c=conversation_id,
+    )
+    assert [row.content for row in asked] == [QUESTION, follow_up]

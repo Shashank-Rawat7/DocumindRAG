@@ -8,6 +8,7 @@ test needs is set (and restored) by monkeypatch.
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from app.core import chat_config
 from app.core.chat_config import (
     DEFAULT_MODEL,
     MAX_DAILY_TOKEN_LIMIT,
@@ -46,6 +47,7 @@ SETTINGS_ENV_NAMES = (
     "GROQ_API_KEY",
     "CHAT_DAILY_TOKEN_LIMIT",
     "CHAT_MODEL",
+    "CHAT_CONTEXTUALIZATION_ENABLED",
 )
 
 
@@ -385,6 +387,87 @@ class TestChatValidationThroughCentralSettings:
         valid_chat(env)  # a valid .env that must be ignored
         with pytest.raises(ChatConfigError):
             load_chat_settings({})
+
+
+# ------------------------------------------------------------- contextualization flag (R5.3.4)
+
+FLAG = "CHAT_CONTEXTUALIZATION_ENABLED"
+
+
+def approve_activation(monkeypatch):
+    """Test-only: stand in for the reviewed code change that would approve activation."""
+    monkeypatch.setattr(chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", True)
+
+
+class TestContextualizationFlagThroughCentralSettings:
+    def test_the_setting_is_optional_and_unset_by_default(self, env):
+        env.write_valid_app()
+        assert load_settings().chat_contextualization_enabled is None
+
+    @pytest.mark.parametrize("raw", ["", "false", "true", "True", "1", "garbage"])
+    def test_any_value_is_kept_verbatim_and_never_stops_the_application(self, env, raw):
+        env.write_valid_app(**{FLAG: raw})
+        assert load_settings().chat_contextualization_enabled == raw
+
+    def test_unset_is_disabled(self, env):
+        valid_chat(env)
+        assert load_chat_settings().contextualization_enabled is False
+
+    @pytest.mark.parametrize("source", ["dotenv", "process"])
+    def test_false_is_disabled(self, env, source):
+        valid_chat(env, **({FLAG: "false"} if source == "dotenv" else {}))
+        if source == "process":
+            env.set(FLAG, "false")
+        assert load_chat_settings().contextualization_enabled is False
+
+    @pytest.mark.parametrize("source", ["dotenv", "process"])
+    def test_true_is_refused_while_activation_is_not_approved(self, env, source):
+        valid_chat(env, **({FLAG: "true"} if source == "dotenv" else {}))
+        if source == "process":
+            env.set(FLAG, "true")
+        with pytest.raises(ChatConfigError, match="not approved") as info:
+            load_chat_settings()
+        assert FLAG in str(info.value)
+
+    @pytest.mark.parametrize("source", ["dotenv", "process"])
+    def test_true_is_enabled_once_approved(self, env, monkeypatch, source):
+        approve_activation(monkeypatch)
+        valid_chat(env, **({FLAG: "true"} if source == "dotenv" else {}))
+        if source == "process":
+            env.set(FLAG, "true")
+        assert load_chat_settings().contextualization_enabled is True
+
+    @pytest.mark.parametrize("source", ["dotenv", "process"])
+    @pytest.mark.parametrize("raw", ["", "True", "FALSE", "1", "yes"])
+    def test_empty_and_invalid_values_are_rejected(self, env, source, raw):
+        valid_chat(env, **({FLAG: raw} if source == "dotenv" else {}))
+        if source == "process":
+            env.set(FLAG, raw)
+        with pytest.raises(ChatConfigError, match=FLAG):
+            load_chat_settings()
+
+    def test_the_process_environment_wins_over_dotenv(self, env):
+        valid_chat(env, **{FLAG: "true"})
+        env.set(FLAG, "false")
+        assert load_chat_settings().contextualization_enabled is False
+        valid_chat(env, **{FLAG: "false"})
+        env.set(FLAG, "true")
+        with pytest.raises(ChatConfigError, match="not approved"):
+            load_chat_settings()
+
+    def test_an_explicit_mapping_ignores_the_central_flag(self, env):
+        valid_chat(env, **{FLAG: "true"})
+        mapping = {"GROQ_API_KEY": KEY, "CHAT_DAILY_TOKEN_LIMIT": "100000"}
+        assert load_chat_settings(mapping).contextualization_enabled is False
+
+    def test_readiness_refuses_true_and_does_not_cache_the_refusal(
+        self, env, langsmith_state
+    ):
+        valid_chat(env, **{FLAG: "true"})
+        with pytest.raises(ChatConfigError, match="not approved"):
+            get_ready_chat_settings()
+        valid_chat(env, **{FLAG: "false"})
+        assert get_ready_chat_settings().contextualization_enabled is False
 
 
 # ------------------------------------------------------------------------------- readiness

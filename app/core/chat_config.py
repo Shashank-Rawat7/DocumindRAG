@@ -8,7 +8,8 @@ Design rules (C9.1):
   missing or invalid value raises ``ChatConfigError``; chat must not run without them.
 * Where the values come from (Option B, central configuration). With no argument,
   ``load_chat_settings`` asks the application's ``Settings`` class (app/core/config.py) for
-  ``groq_api_key``, ``chat_daily_token_limit`` and ``chat_model``, so these variables are
+  ``groq_api_key``, ``chat_daily_token_limit``, ``chat_model`` and
+  ``chat_contextualization_enabled``, so these variables are
   configured the same way as every other setting: the process environment, or the ``.env``
   file, the environment winning. ``Settings`` is built lazily, when this function runs (the
   import of ``app.core.config`` is inside the function), never at import of this module. The
@@ -31,12 +32,19 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Final
 
 from pydantic import SecretStr
 
 ENV_DAILY_TOKEN_LIMIT = "CHAT_DAILY_TOKEN_LIMIT"
 ENV_GROQ_API_KEY = "GROQ_API_KEY"
 ENV_MODEL = "CHAT_MODEL"
+ENV_CONTEXTUALIZATION_ENABLED = "CHAT_CONTEXTUALIZATION_ENABLED"
+
+# Activation lock (R5.3.4, D7): follow-up question contextualization stays off until it has
+# been evaluated and explicitly approved. While this is False the environment variable cannot
+# turn it on. Changing it is a reviewed code change, never configuration.
+CONTEXTUALIZATION_ACTIVATION_APPROVED: Final = False
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
@@ -54,6 +62,11 @@ RETRY_AFTER_MAX_SECONDS = 15
 MAX_REQUEST_RESERVATION = PROMPT_TOKEN_BUDGET + MAX_COMPLETION_TOKENS
 # Per-request sanity ceiling (NOT a TPM safeguard; see the module docstring).
 PER_REQUEST_TOKEN_CEILING = 6000
+# Largest reservation of the one question-rewrite attempt (R5): its prompt limit 1200 plus
+# its completion limit 256. A request's rewrite reservation plus one generation reservation
+# must fit PER_REQUEST_TOKEN_CEILING. This limits RESERVATIONS only: billed usage can exceed
+# a reservation, because the prompt estimate is heuristic.
+MAX_REWRITE_RESERVATION = 1456
 # Margin the lease must keep over the provider timeout.
 LEASE_MARGIN_SECONDS = 15
 
@@ -76,6 +89,22 @@ class ChatSettings:
     groq_api_key: SecretStr
     daily_token_limit: int
     model: str
+    contextualization_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        # The loader is not the only way to build this object, so the lock is checked here too.
+        if type(self.contextualization_enabled) is not bool:
+            raise ChatConfigError(
+                "invalid chat configuration: contextualization_enabled must be a bool"
+            )
+        if (
+            self.contextualization_enabled
+            and CONTEXTUALIZATION_ACTIVATION_APPROVED is not True
+        ):
+            raise ChatConfigError(
+                f"invalid chat configuration: {ENV_CONTEXTUALIZATION_ENABLED} cannot be "
+                "enabled: contextualization activation is not approved in this build"
+            )
 
 
 def _check_constants() -> None:
@@ -87,6 +116,10 @@ def _check_constants() -> None:
     if MAX_REQUEST_RESERVATION > PER_REQUEST_TOKEN_CEILING:
         raise RuntimeError(
             "maximum request reservation exceeds the per-request ceiling"
+        )
+    if MAX_REWRITE_RESERVATION + MAX_REQUEST_RESERVATION > PER_REQUEST_TOKEN_CEILING:
+        raise RuntimeError(
+            "rewrite plus generation reservation exceeds the per-request ceiling"
         )
     if MAX_DAILY_TOKEN_LIMIT < MAX_REQUEST_RESERVATION:
         raise RuntimeError("daily limit bound is below the maximum request reservation")
@@ -163,8 +196,28 @@ def _read_model(raw: object, problems: list[str]) -> str | None:
     return raw
 
 
-def _central_values() -> tuple[object, object, object]:
-    """The raw (limit, key, model) from the application's ``Settings`` (env, then .env).
+def _read_contextualization_enabled(raw: object, problems: list[str]) -> bool:
+    if raw is None:
+        return False
+    if type(raw) is not str or raw not in ("true", "false"):
+        problems.append(
+            f'{ENV_CONTEXTUALIZATION_ENABLED} must be exactly "true" or "false" when set '
+            "(unset it to leave contextualization disabled)"
+        )
+        return False
+    if raw == "false":
+        return False
+    if CONTEXTUALIZATION_ACTIVATION_APPROVED is not True:
+        problems.append(
+            f'{ENV_CONTEXTUALIZATION_ENABLED} cannot be "true": contextualization '
+            "activation is not approved in this build"
+        )
+        return False
+    return True
+
+
+def _central_values() -> tuple[object, object, object, object]:
+    """The raw (limit, key, model, flag) from the application's ``Settings`` (env, then .env).
 
     ``app.core.config`` is imported here, not at module level, so importing this module stays
     free of any configuration or database work. ``Settings`` is built fresh, so a change to the
@@ -191,7 +244,12 @@ def _central_values() -> tuple[object, object, object]:
             + ", ".join(names or ["the settings"])
             + " (the values are not shown)"
         ) from None
-    return central.chat_daily_token_limit, central.groq_api_key, central.chat_model
+    return (
+        central.chat_daily_token_limit,
+        central.groq_api_key,
+        central.chat_model,
+        central.chat_contextualization_enabled,
+    )
 
 
 def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings:
@@ -201,17 +259,22 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
     ``.env``). With a mapping, only that mapping is used.
     """
     if environ is None:
-        raw_limit, raw_key, raw_model = _central_values()
+        raw_limit, raw_key, raw_model, raw_contextualization = _central_values()
     else:
         raw_limit = environ.get(ENV_DAILY_TOKEN_LIMIT)
         raw_key = environ.get(ENV_GROQ_API_KEY)
         raw_model = environ.get(ENV_MODEL)
+        raw_contextualization = environ.get(ENV_CONTEXTUALIZATION_ENABLED)
     problems: list[str] = []
     daily_limit = _read_daily_limit(raw_limit, problems)
     api_key = _read_api_key(raw_key, problems)
     model = _read_model(raw_model, problems)
+    contextualization = _read_contextualization_enabled(raw_contextualization, problems)
     if problems or daily_limit is None or api_key is None or model is None:
         raise ChatConfigError("invalid chat configuration: " + "; ".join(problems))
     return ChatSettings(
-        groq_api_key=api_key, daily_token_limit=daily_limit, model=model
+        groq_api_key=api_key,
+        daily_token_limit=daily_limit,
+        model=model,
+        contextualization_enabled=contextualization,
     )

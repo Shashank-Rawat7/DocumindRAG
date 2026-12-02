@@ -303,6 +303,49 @@ def test_a_legal_history_is_not_mutated_into_an_illegal_one_by_reordering():
     assert "I3" in invariants(succeeded(), list(reversed(legal)))
 
 
+# ---------------------------------------------------------------- the rewrite attempt (R5.2)
+
+
+def rewrite(number, status, **kw):
+    return a(number, status, purpose="rewrite", **kw)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "succeeded",
+        "failed_before_call",
+        "failed_with_usage",
+        "rate_limited",
+        "uncertain",
+        "abandoned",
+        "rejected",
+    ],
+)
+def test_a_settled_rewrite_is_neither_a_retry_a_success_nor_a_result(status):
+    history = [rewrite(1, status), a(2, "succeeded")]
+    assert check_history(succeeded(), history) == []
+    assert classify(progress(), history[:1]) == "S1"
+    assert check_history(progress(), history[:1]) == []
+    assert check_history(failed("quota_exceeded"), history[:1]) == []
+
+
+def test_a_rewrite_429_does_not_count_towards_the_generation_cap():
+    history = [rewrite(1, "rate_limited"), a(2, "rate_limited"), a(3, "succeeded")]
+    assert check_history(succeeded(), history) == []
+
+
+def test_a_succeeded_rewrite_does_not_make_a_request_succeeded():
+    assert "I5" in invariants(succeeded(), [rewrite(1, "succeeded")])
+
+
+def test_the_rewrite_must_be_single_and_first():
+    two = [rewrite(1, "abandoned"), rewrite(2, "abandoned")]
+    assert "I9" in invariants(progress(), two)
+    late = [a(1, "failed_before_call"), rewrite(2, "abandoned")]
+    assert "I9" in invariants(progress(), late)
+
+
 # ---------------------------------------------------------------- the DB loader agrees
 
 

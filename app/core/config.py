@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     chat_daily_token_limit: str | None = None
     chat_model: str | None = DEFAULT_MODEL
+    chat_contextualization_enabled: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

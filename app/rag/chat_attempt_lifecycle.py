@@ -52,6 +52,12 @@ still in progress. Failing after the provider generated an answer that cannot be
 ``settle_failed_in_transaction`` is used only by
 ``chat_request_finalization.fail_request_after_generation``.
 
+Rewrite attempts (R5.2). A rewrite publishes nothing and never changes its request, so its two
+missing transitions are public here: ``settle_rewrite_succeeded`` and
+``settle_rewrite_rejected``. Both use the same fence plus ``purpose = 'rewrite'``; a live
+running attempt of the other purpose is reported as WRONG_PHASE and left unchanged. The other
+transitions above apply to either purpose.
+
 Not done here: any change to ``chat_requests``, messages or conversations (request
 finalization is C8.5), taking over after expiry (the caller expires, then calls
 ``start_attempt``), and the error-code vocabulary. Error codes are supplied by the caller
@@ -86,6 +92,8 @@ __all__ = [
     "mark_llm_started",
     "mark_rate_limited",
     "mark_uncertain",
+    "settle_rewrite_rejected",
+    "settle_rewrite_succeeded",
 ]
 
 LEASE_EXPIRED_CODE = "lease_expired"
@@ -165,11 +173,17 @@ def _why_not_applied(db: Session, attempt_id: int) -> TransitionOutcome:
 
 
 def _fenced_update(
-    db: Session, attempt_id: int, values: dict, *, started: bool
+    db: Session,
+    attempt_id: int,
+    values: dict,
+    *,
+    started: bool,
+    purpose: str | None = None,
 ) -> TransitionOutcome:
     """Apply ``values`` iff the attempt is running, its lease is live and the phase matches.
 
     ``started`` is the required phase: True needs llm_started_at set, False needs it NULL.
+    ``purpose``, when given, must also match.
     Must run inside the caller's transaction.
     """
     phase = (
@@ -177,16 +191,16 @@ def _fenced_update(
         if started
         else attempt.llm_started_at.is_(None)
     )
+    conditions = [
+        attempt.id == attempt_id,
+        attempt.status == "running",
+        attempt.lease_expires_at > func.clock_timestamp(),
+        phase,
+    ]
+    if purpose is not None:
+        conditions.append(attempt.purpose == purpose)
     applied = db.execute(
-        update(attempt)
-        .where(
-            attempt.id == attempt_id,
-            attempt.status == "running",
-            attempt.lease_expires_at > func.clock_timestamp(),
-            phase,
-        )
-        .values(**values)
-        .returning(attempt.id)
+        update(attempt).where(*conditions).values(**values).returning(attempt.id)
     ).first()
     if applied is not None:
         return TransitionOutcome.APPLIED
@@ -383,6 +397,48 @@ def mark_rate_limited(
             attempt_id,
             _settled("rate_limited", charged_tokens=0, error_code=error_code),
             started=True,
+        )
+
+
+def settle_rewrite_succeeded(
+    db: Session,
+    attempt_id: int,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> TransitionOutcome:
+    """Settle a started rewrite attempt whose provider call completed.
+
+    Charged like a successful generation: actual usage, or the reservation when the provider
+    reported none. It says nothing about whether the rewritten text was usable.
+    """
+    _check_id("attempt_id", attempt_id)
+    validate_optional_usage(prompt_tokens, completion_tokens)
+    if prompt_tokens is None:
+        values = _settled("succeeded", charged_tokens=attempt.reserved_tokens)
+    else:
+        values = _settled(
+            "succeeded",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            charged_tokens=prompt_tokens + completion_tokens,
+        )
+    with db.begin():
+        return _fenced_update(db, attempt_id, values, started=True, purpose="rewrite")
+
+
+def settle_rewrite_rejected(
+    db: Session, attempt_id: int, error_code: str
+) -> TransitionOutcome:
+    """Settle a started rewrite attempt the provider rejected before generating (charge 0)."""
+    _check_id("attempt_id", attempt_id)
+    _check_error_code(error_code)
+    with db.begin():
+        return _fenced_update(
+            db,
+            attempt_id,
+            _settled("rejected", charged_tokens=0, error_code=error_code),
+            started=True,
+            purpose="rewrite",
         )
 
 
