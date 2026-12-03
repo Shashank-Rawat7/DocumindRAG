@@ -5,6 +5,7 @@ from app.core.security_headers import SecurityHeadersMiddleware
 from app.core.error_handlers import unhandled_exception_handler
 from app.core.openapi_contract import install_openapi_contract
 import logging
+from contextlib import asynccontextmanager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,8 +19,17 @@ from app.api import health, documents, auth, indexing, conversations, chat
 from app.core.middleware import RequestLoggingMiddleware
 from app.models import chat_request, chat_request_attempt, chunk, conversation, document, message, message_citation, user
 from app.core.config import settings 
+from app.rag.warmup import start_embedding_warmup
 
-app = FastAPI(title=settings.app_name)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if settings.embedding_warmup_enabled:
+        start_embedding_warmup()  # returns at once; the model loads in a background thread
+    yield
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 install_openapi_contract(app)
 
 app.state.limiter = limiter

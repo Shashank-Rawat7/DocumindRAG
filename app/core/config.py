@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # once it expires, another worker may take the document over. Builds are not
     # heart-beaten in V1, so this must exceed the slowest expected build.
     indexing_lease_minutes: int = Field(default=15, ge=1)
+    # Load the embedding model in a background thread at start-up (app/rag/warmup.py).
+    # Off by default: tests, CLIs and other environments keep the lazy load.
+    embedding_warmup_enabled: bool = False
 
     # Chat settings (C9). All optional HERE so the application starts, and document upload and
     # indexing keep working, without Groq credentials; only live chat is refused. They are

@@ -23,6 +23,8 @@ if not (make_url(TEST_DATABASE_URL).database or "").endswith("_test"):
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-only-0123456789"
 os.environ["ENVIRONMENT"] = "test"
+# Overrides a developer's .env: no test run may start loading the real model at app start-up.
+os.environ["EMBEDDING_WARMUP_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
