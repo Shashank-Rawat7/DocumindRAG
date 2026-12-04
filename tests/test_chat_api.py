@@ -25,6 +25,7 @@ from app.api.chat_errors import (
     NOT_FOUND,
     map_error_code,
 )
+from app.core import chat_config
 from app.core.chat_config import ChatConfigError, ChatSettings
 from app.core.database import SessionLocal, engine
 from app.core.rate_limit import limiter
@@ -66,7 +67,15 @@ CITATION_FIELDS = {
     "source_version",
     "source_sha256",
 }
-MESSAGE_FIELDS = {"id", "seq", "role", "content", "created_at", "citations"}
+MESSAGE_FIELDS = {
+    "id",
+    "seq",
+    "role",
+    "content",
+    "created_at",
+    "citations",
+    "attribution",
+}
 
 
 # ---------------------------------------------------------------- seeding and helpers
@@ -339,6 +348,7 @@ def test_a_new_question_is_answered_with_both_persisted_messages(
     assert set(user) == set(assistant) == MESSAGE_FIELDS
     assert (user["seq"], user["role"], user["content"]) == (1, "user", QUESTION)
     assert user["citations"] == []
+    assert user["attribution"] is None and assistant["attribution"] is None  # no tags
     assert (assistant["seq"], assistant["role"]) == (2, "assistant")
     assert assistant["content"] == ANSWER
     assert [c["ordinal"] for c in assistant["citations"]] == [1, 2]
@@ -975,3 +985,53 @@ def test_the_openapi_response_describes_both_success_shapes(client):
         "AskAnsweredResponse",
         "AskNoAnswerResponse",
     }
+
+
+# ---------------------------------------------------------------- answer attribution (CP5)
+
+
+@pytest.fixture
+def tagged(wired, monkeypatch):
+    """Answer tags on, for this test only: the build's activation lock stays closed."""
+    monkeypatch.setattr(chat_config, "ANSWER_TAGS_ACTIVATION_APPROVED", True)
+    settings = ChatSettings(
+        groq_api_key=SecretStr("not-a-real-key"),
+        daily_token_limit=10_000_000,
+        model="m",
+        answer_tags_enabled=True,
+    )
+    monkeypatch.setattr(chat_deps, "get_ready_chat_settings", lambda: settings)
+    return wired
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "attribution"),
+    [
+        ("documents", "It says so [1].", {"source": "documents", "issue": None}),
+        ("unknown", "Not covered.", {"source": "unknown", "issue": None}),
+        (
+            "documents",
+            "It says so [1] and [9].",
+            {"source": "unlabelled", "issue": "invalid_citation"},
+        ),
+    ],
+)
+def test_a_new_answer_its_replay_and_the_history_report_the_same_attribution(
+    api, tagged, auth_headers, alice, label, body, attribution
+):
+    make_world(alice)
+    reply = f"<<<ANSWER {label}>>>\n{body}\n<<<END ANSWER>>>"
+    first = answered(tagged, api, auth_headers, [completed(reply, USAGE)]).json()
+    assert first["user_message"]["attribution"] is None
+    assert first["assistant_message"]["attribution"] == attribution
+    assert first["assistant_message"]["content"] == body
+
+    replay = ask(api, auth_headers).json()
+    assert replay["replayed"] is True
+    assert {**replay, "replayed": False} == first
+
+    history = api.get(
+        f"/api/v1/conversations/{first['conversation_id']}/messages",
+        headers=auth_headers,
+    ).json()
+    assert history == [first["user_message"], first["assistant_message"]]

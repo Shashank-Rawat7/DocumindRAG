@@ -306,6 +306,7 @@ C11_RUNTIME_MODULES = (
     "app.models.message_citation",
     "app.models.user",
     "app.rag",
+    "app.rag.chat_answer_tags",
     "app.rag.chat_attempt_lifecycle",
     "app.rag.chat_attempt_start",
     "app.rag.chat_citations",

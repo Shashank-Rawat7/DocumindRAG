@@ -12,6 +12,11 @@ class Message(Base):
     no status column. seq orders messages inside a conversation independently of
     timestamps. Ownership is NOT stored here: always join to conversations and
     filter owner_id. Citations live in message_citations (C9.4b), written with the message.
+
+    answer_source, answer_format and attribution_issue (CP5) describe how an assistant answer
+    was attributed. All three are NULL for user messages and for answers without tags; nothing
+    writes them yet. A source is the model's claim as checked by the server, never evidence
+    that the documents support the answer.
     """
 
     __tablename__ = "messages"
@@ -20,6 +25,21 @@ class Message(Base):
         CheckConstraint("seq >= 1", name="ck_messages_seq_positive"),
         CheckConstraint("role IN ('user', 'assistant')", name="ck_messages_role_valid"),
         CheckConstraint("length(trim(content)) > 0", name="ck_messages_content_not_blank"),
+        CheckConstraint(
+            "(answer_source IS NULL AND answer_format IS NULL AND attribution_issue IS NULL) "
+            "OR (role = 'assistant' AND answer_source IS NOT NULL AND answer_format IS NOT NULL)",
+            name="ck_messages_answer_metadata_consistent",
+        ),
+        CheckConstraint(
+            "answer_source IS NULL "
+            "OR (answer_source = 'unlabelled') = (attribution_issue IS NOT NULL)",
+            name="ck_messages_attribution_issue_consistent",
+        ),
+        CheckConstraint(
+            "answer_source IS NULL "
+            "OR answer_source IN ('documents', 'general', 'unknown', 'unlabelled')",
+            name="ck_messages_answer_source_valid",
+        ),
     )
 
     id = Column(Integer, primary_key=True)
@@ -35,6 +55,9 @@ class Message(Base):
     seq = Column(Integer, nullable=False)
     role = Column(String, nullable=False)
     content = Column(Text, nullable=False)
+    answer_source = Column(String, nullable=True)
+    answer_format = Column(String, nullable=True)
+    attribution_issue = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     conversation = relationship("Conversation", back_populates="messages")

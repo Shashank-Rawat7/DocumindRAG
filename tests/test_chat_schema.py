@@ -25,12 +25,18 @@ MIGRATION_6_REVISION = "4a06e23062ae"
 MIGRATION_6_DOWN_REVISION = "0b0212c1cca6"
 
 CONVERSATION_COLUMNS = {"id", "owner_id", "title", "created_at", "updated_at"}
-MESSAGE_COLUMNS = {"id", "conversation_id", "seq", "role", "content", "created_at"}
+ANSWER_METADATA_COLUMNS = {"answer_source", "answer_format", "attribution_issue"}
+MESSAGE_COLUMNS = {
+    "id", "conversation_id", "seq", "role", "content", "created_at", *ANSWER_METADATA_COLUMNS
+}
 EXPECTED_CONVERSATION_CHECKS = {"ck_conversations_title_not_blank"}
 EXPECTED_MESSAGE_CHECKS = {
     "ck_messages_seq_positive",
     "ck_messages_role_valid",
     "ck_messages_content_not_blank",
+    "ck_messages_answer_metadata_consistent",
+    "ck_messages_attribution_issue_consistent",
+    "ck_messages_answer_source_valid",
 }
 
 
@@ -161,7 +167,10 @@ def test_messages_has_the_expected_columns_types_and_nullability_and_no_owner():
     columns = {c["name"]: c for c in inspect(engine).get_columns("messages")}
 
     assert set(columns) == MESSAGE_COLUMNS  # in particular: no owner_id, no status
-    assert {name for name, c in columns.items() if c["nullable"]} == set()
+    assert {name for name, c in columns.items() if c["nullable"]} == ANSWER_METADATA_COLUMNS
+    for name in ANSWER_METADATA_COLUMNS:
+        assert isinstance(columns[name]["type"], sa.String), name
+        assert columns[name]["default"] is None, name
     assert isinstance(columns["id"]["type"], sa.Integer)
     assert isinstance(columns["conversation_id"]["type"], sa.Integer)
     assert isinstance(columns["seq"]["type"], sa.Integer)

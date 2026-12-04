@@ -534,6 +534,25 @@ def test_the_message_role_stays_a_plain_string(schema):
     assert "enum" not in role
 
 
+def test_the_message_attribution_is_required_and_nullable(schema):
+    models = schema["components"]["schemas"]
+    message = models["MessageResponse"]
+    assert "attribution" in message["required"]
+    assert message["properties"]["attribution"]["anyOf"] == [
+        {"$ref": "#/components/schemas/AnswerAttributionResponse"},
+        {"type": "null"},
+    ]
+    attribution = models["AnswerAttributionResponse"]
+    assert set(attribution["properties"]) == set(attribution["required"])
+    assert set(attribution["required"]) == {"source", "issue"}
+    assert attribution["properties"]["source"]["enum"] == [
+        "documents",
+        "general",
+        "unknown",
+        "unlabelled",
+    ]
+
+
 # ---------------------------------------------------------------- runtime preservation
 
 

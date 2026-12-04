@@ -19,10 +19,10 @@ from app.rag.citation_span import (
     verify_citation_span,
 )
 from app.schemas.conversation import (
-    CitationResponse,
     CitationSpanResponse,
     ConversationResponse,
     MessageResponse,
+    message_response,
 )
 
 logger = logging.getLogger("documind")
@@ -88,17 +88,7 @@ def list_messages(
     )
     if page is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    return [
-        MessageResponse(
-            id=message.id,
-            seq=message.seq,
-            role=message.role,
-            content=message.content,
-            created_at=message.created_at,
-            citations=[CitationResponse.model_validate(c) for c in citations],
-        )
-        for message, citations in page
-    ]
+    return [message_response(message, citations) for message, citations in page]
 
 
 @router.delete(

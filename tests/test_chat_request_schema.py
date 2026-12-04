@@ -41,6 +41,7 @@ MIGRATION_10_FILE = (
     PROJECT_ROOT / "migrations" / "versions" / "d5b9e2a71c64_add_attempt_purpose.py"
 )
 MIGRATION_10_REVISION = "d5b9e2a71c64"
+MIGRATION_11_REVISION = "51f6dc6e031b"
 MIGRATION_8_CHANGED_CHECKS = {
     "ck_chat_request_attempts_status_valid",
     "ck_chat_request_attempts_llm_started_consistent",
@@ -276,14 +277,15 @@ def request_id(db, owner_id):
 
 # ---------- migration #7 position and registration ----------
 
-def test_migration_7_follows_migration_6_and_migration_10_is_the_newest_head():
+def test_migration_7_follows_migration_6_and_migration_11_is_the_newest_head():
     script = ScriptDirectory.from_config(Config(str(PROJECT_ROOT / "alembic.ini")))
 
     assert script.get_revision(MIGRATION_7_REVISION).down_revision == MIGRATION_7_DOWN_REVISION
     assert script.get_revision(MIGRATION_8_REVISION).down_revision == MIGRATION_7_REVISION
     assert script.get_revision(MIGRATION_9_REVISION).down_revision == MIGRATION_8_REVISION
     assert script.get_revision(MIGRATION_10_REVISION).down_revision == MIGRATION_9_REVISION
-    assert script.get_heads() == [MIGRATION_10_REVISION]
+    assert script.get_revision(MIGRATION_11_REVISION).down_revision == MIGRATION_10_REVISION
+    assert script.get_heads() == [MIGRATION_11_REVISION]
 
 
 def test_models_are_registered_in_app_main_and_alembic_env():

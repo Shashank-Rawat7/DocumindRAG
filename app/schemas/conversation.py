@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConversationResponse(BaseModel):
@@ -37,6 +37,31 @@ class CitationResponse(BaseModel):
     source_sha256: str
 
 
+class AnswerAttributionResponse(BaseModel):
+    """How an assistant answer was attributed (CP5).
+
+    This is not a measure of correctness or grounding. No value, including `documents`, shows
+    that the cited passages support the answer.
+    """
+
+    source: Literal["documents", "general", "unknown", "unlabelled"] = Field(
+        description=(
+            "`documents`: the model reported that it answered from the documents, and the "
+            "reply passed the format and citation-marker checks. `unknown`: the model "
+            "reported that the documents could not answer, and the reply passed those "
+            "checks. `unlabelled`: assigned by the server, not the model, when attribution "
+            "could not be established (see `issue`). `general`: allowed in storage; this "
+            "version does not produce it."
+        )
+    )
+    issue: str | None = Field(
+        description=(
+            "A short code saying why the source is `unlabelled`, for example "
+            "`invalid_citation`; null for every other source. Codes may be added."
+        )
+    )
+
+
 class MessageResponse(BaseModel):
     """One message with its citations (ordinal order; empty for user messages)."""
 
@@ -48,6 +73,35 @@ class MessageResponse(BaseModel):
     content: str
     created_at: datetime
     citations: list[CitationResponse]
+    attribution: AnswerAttributionResponse | None = Field(
+        description=(
+            "Null when no attribution was recorded: user messages, answers generated "
+            "without answer tags, and older answers. Not evidence of grounding."
+        )
+    )
+
+
+def message_response(message, citations) -> MessageResponse:
+    """The one way a stored message and its citation rows become a response.
+
+    Used by POST /ask (new and replayed answers) and by the conversation history. The
+    attribution comes only from the stored columns, never from the content. ``answer_format``
+    is internal and not returned.
+    """
+    attribution = None
+    if message.answer_source is not None:
+        attribution = AnswerAttributionResponse(
+            source=message.answer_source, issue=message.attribution_issue
+        )
+    return MessageResponse(
+        id=message.id,
+        seq=message.seq,
+        role=message.role,
+        content=message.content,
+        created_at=message.created_at,
+        citations=[CitationResponse.model_validate(c) for c in citations],
+        attribution=attribution,
+    )
 
 
 class CitationSpanResponse(BaseModel):

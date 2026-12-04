@@ -41,6 +41,11 @@ and inserts the ``message_citations`` rows. Any mismatch rolls the whole publish
 (``INVALID_CITATIONS`` after the rollback); a database failure rolls it back by raising. The
 database cannot prove that retrieval happened: that guarantee belongs to the caller.
 
+Answer attribution (CP5). ``publish_success`` optionally takes the ``attribution`` of the
+assistant answer and writes its source, format and issue in the assistant message's INSERT, so
+they commit or roll back with the message, its citations and the request. Without one the three
+columns stay NULL. The user message never carries them.
+
 ``fail_request_after_generation`` is the atomic failure for an answer that was generated but
 cannot be published (for example ``INVALID_CITATIONS``): in ONE transaction, request row
 first and the attempt second, it settles the attempt with the actual usage
@@ -70,6 +75,7 @@ from sqlalchemy.orm import Session
 from app.models import user as _user_model  # noqa: F401  (see the note below)
 from app.models.chat_request import ChatRequest
 from app.models.chat_request_attempt import ChatRequestAttempt
+from app.rag.chat_answer_tags import Attribution
 from app.rag.chat_attempt_lifecycle import (
     TransitionOutcome,
     settle_failed_in_transaction,
@@ -239,6 +245,7 @@ def publish_success(
     completion_tokens: int | None = None,
     citations: Sequence[Citation] = (),
     retrieved_chunks: Sequence[RetrievedChunk] = (),
+    attribution: Attribution | None = None,
 ) -> PublishResult:
     _check_id("owner_id", owner_id)
     _check_id("request_id", request_id)
@@ -247,6 +254,8 @@ def publish_success(
     _check_content("assistant_content", assistant_content)
     validate_optional_usage(prompt_tokens, completion_tokens)
     citations = _check_citation_arguments(citations, retrieved_chunks)
+    if attribution is not None and type(attribution) is not Attribution:
+        raise FinalizationArgumentError("attribution must be an Attribution")
     retrieved = tuple(retrieved_chunks)
 
     try:
@@ -262,6 +271,7 @@ def publish_success(
                 completion_tokens,
                 citations,
                 retrieved,
+                attribution,
             )
     except _Rollback as rollback:  # the transaction has exited (rolled back) by now
         return rollback.result
@@ -420,6 +430,7 @@ def _publish(
     completion_tokens: int | None,
     citations: tuple[Citation, ...],
     retrieved_chunks: tuple[RetrievedChunk, ...],
+    attribution: Attribution | None,
 ) -> PublishResult:
     # 1. The request must be this owner's, own this generation attempt, and still be in
     # progress.
@@ -510,15 +521,26 @@ def _publish(
             "content": user_content,
         },
     ).scalar_one()
-    assistant_message_id = db.execute(
-        insert_message,
-        {
-            "c": conversation_id,
-            "seq": next_seq + 1,
-            "role": "assistant",
-            "content": assistant_content,
-        },
-    ).scalar_one()
+    assistant_values = {
+        "c": conversation_id,
+        "seq": next_seq + 1,
+        "role": "assistant",
+        "content": assistant_content,
+    }
+    insert_assistant = insert_message
+    if attribution is not None:
+        issue = attribution.attribution_issue
+        insert_assistant = text(
+            "INSERT INTO messages (conversation_id, seq, role, content,"
+            " answer_source, answer_format, attribution_issue)"
+            " VALUES (:c, :seq, :role, :content, :source, :format, :issue) RETURNING id"
+        )
+        assistant_values |= {
+            "source": attribution.answer_source.value,
+            "format": attribution.answer_format,
+            "issue": None if issue is None else issue.value,
+        }
+    assistant_message_id = db.execute(insert_assistant, assistant_values).scalar_one()
     # 4b. The citations, in this transaction: checked against the database, then inserted.
     if not _persist_citations(db, owner_id, assistant_message_id, citations):
         raise _Rollback(PublishResult(PublishOutcome.INVALID_CITATIONS))

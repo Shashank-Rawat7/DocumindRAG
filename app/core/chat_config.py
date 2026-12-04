@@ -8,8 +8,8 @@ Design rules (C9.1):
   missing or invalid value raises ``ChatConfigError``; chat must not run without them.
 * Where the values come from (Option B, central configuration). With no argument,
   ``load_chat_settings`` asks the application's ``Settings`` class (app/core/config.py) for
-  ``groq_api_key``, ``chat_daily_token_limit``, ``chat_model`` and
-  ``chat_contextualization_enabled``, so these variables are
+  ``groq_api_key``, ``chat_daily_token_limit``, ``chat_model``,
+  ``chat_contextualization_enabled`` and ``chat_answer_tags_enabled``, so these variables are
   configured the same way as every other setting: the process environment, or the ``.env``
   file, the environment winning. ``Settings`` is built lazily, when this function runs (the
   import of ``app.core.config`` is inside the function), never at import of this module. The
@@ -40,11 +40,18 @@ ENV_DAILY_TOKEN_LIMIT = "CHAT_DAILY_TOKEN_LIMIT"
 ENV_GROQ_API_KEY = "GROQ_API_KEY"
 ENV_MODEL = "CHAT_MODEL"
 ENV_CONTEXTUALIZATION_ENABLED = "CHAT_CONTEXTUALIZATION_ENABLED"
+ENV_ANSWER_TAGS_ENABLED = "CHAT_ANSWER_TAGS_ENABLED"
 
 # Activation lock (R5.3.4, D7): follow-up question contextualization stays off until it has
 # been evaluated and explicitly approved. While this is False the environment variable cannot
 # turn it on. Changing it is a reviewed code change, never configuration.
 CONTEXTUALIZATION_ACTIVATION_APPROVED: Final = False
+
+# Activation lock (CP5): tagged answers stay off until the experiment has passed, the C11 and
+# smoke tooling can handle them and activation is separately approved. While this is False,
+# CHAT_ANSWER_TAGS_ENABLED=true is a configuration error: chat is refused, never silently run
+# without tags. Changing it is a reviewed code change, never configuration.
+ANSWER_TAGS_ACTIVATION_APPROVED: Final = False
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
@@ -90,6 +97,7 @@ class ChatSettings:
     daily_token_limit: int
     model: str
     contextualization_enabled: bool = False
+    answer_tags_enabled: bool = False
 
     def __post_init__(self) -> None:
         # The loader is not the only way to build this object, so the lock is checked here too.
@@ -104,6 +112,15 @@ class ChatSettings:
             raise ChatConfigError(
                 f"invalid chat configuration: {ENV_CONTEXTUALIZATION_ENABLED} cannot be "
                 "enabled: contextualization activation is not approved in this build"
+            )
+        if type(self.answer_tags_enabled) is not bool:
+            raise ChatConfigError(
+                "invalid chat configuration: answer_tags_enabled must be a bool"
+            )
+        if self.answer_tags_enabled and ANSWER_TAGS_ACTIVATION_APPROVED is not True:
+            raise ChatConfigError(
+                f"invalid chat configuration: {ENV_ANSWER_TAGS_ENABLED} cannot be "
+                "enabled: answer tags activation is not approved in this build"
             )
 
 
@@ -216,8 +233,29 @@ def _read_contextualization_enabled(raw: object, problems: list[str]) -> bool:
     return True
 
 
-def _central_values() -> tuple[object, object, object, object]:
-    """The raw (limit, key, model, flag) from the application's ``Settings`` (env, then .env).
+def _read_answer_tags_enabled(raw: object, problems: list[str]) -> bool:
+    if raw is None:
+        return False
+    if type(raw) is not str or raw not in ("true", "false"):
+        problems.append(
+            f'{ENV_ANSWER_TAGS_ENABLED} must be exactly "true" or "false" when set '
+            "(unset it to leave answer tags disabled)"
+        )
+        return False
+    if raw == "false":
+        return False
+    if ANSWER_TAGS_ACTIVATION_APPROVED is not True:
+        problems.append(
+            f'{ENV_ANSWER_TAGS_ENABLED} cannot be "true": answer tags activation is not '
+            "approved in this build"
+        )
+        return False
+    return True
+
+
+def _central_values() -> tuple[object, object, object, object, object]:
+    """The raw (limit, key, model, contextualization flag, answer tags flag) from ``Settings``
+    (env, then .env).
 
     ``app.core.config`` is imported here, not at module level, so importing this module stays
     free of any configuration or database work. ``Settings`` is built fresh, so a change to the
@@ -249,6 +287,7 @@ def _central_values() -> tuple[object, object, object, object]:
         central.groq_api_key,
         central.chat_model,
         central.chat_contextualization_enabled,
+        central.chat_answer_tags_enabled,
     )
 
 
@@ -259,17 +298,21 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
     ``.env``). With a mapping, only that mapping is used.
     """
     if environ is None:
-        raw_limit, raw_key, raw_model, raw_contextualization = _central_values()
+        raw_limit, raw_key, raw_model, raw_contextualization, raw_answer_tags = (
+            _central_values()
+        )
     else:
         raw_limit = environ.get(ENV_DAILY_TOKEN_LIMIT)
         raw_key = environ.get(ENV_GROQ_API_KEY)
         raw_model = environ.get(ENV_MODEL)
         raw_contextualization = environ.get(ENV_CONTEXTUALIZATION_ENABLED)
+        raw_answer_tags = environ.get(ENV_ANSWER_TAGS_ENABLED)
     problems: list[str] = []
     daily_limit = _read_daily_limit(raw_limit, problems)
     api_key = _read_api_key(raw_key, problems)
     model = _read_model(raw_model, problems)
     contextualization = _read_contextualization_enabled(raw_contextualization, problems)
+    answer_tags = _read_answer_tags_enabled(raw_answer_tags, problems)
     if problems or daily_limit is None or api_key is None or model is None:
         raise ChatConfigError("invalid chat configuration: " + "; ".join(problems))
     return ChatSettings(
@@ -277,4 +320,5 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
         daily_token_limit=daily_limit,
         model=model,
         contextualization_enabled=contextualization,
+        answer_tags_enabled=answer_tags,
     )

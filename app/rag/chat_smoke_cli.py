@@ -135,7 +135,7 @@ class SmokeContract:
 
     database: str = "documind_c97_smoke"
     port: int = 5434
-    migration_head: str = "d5b9e2a71c64"
+    migration_head: str = "51f6dc6e031b"
     embedding_id: str = (
         "intfloat/multilingual-e5-small@614241f622f53c4eeff9890bdc4f31cfecc418b3"
     )

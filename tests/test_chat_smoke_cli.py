@@ -445,7 +445,7 @@ class TestContract:
         assert (c.database, c.port, c.migration_head) == (
             "documind_c97_smoke",
             5434,
-            "d5b9e2a71c64",
+            "51f6dc6e031b",
         )
         assert (
             c.embedding_id

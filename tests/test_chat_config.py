@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from app.core import chat_config
 from app.core.chat_config import (
     DEFAULT_MODEL,
+    ENV_ANSWER_TAGS_ENABLED,
     ENV_CONTEXTUALIZATION_ENABLED,
     ENV_DAILY_TOKEN_LIMIT,
     ENV_GROQ_API_KEY,
@@ -383,21 +384,23 @@ class TestContextualizationFlagOnDirectConstruction:
         assert positional.contextualization_enabled is False
         assert keyword.contextualization_enabled is False
 
-    def test_the_new_field_is_last_and_the_only_one_with_a_default(self):
+    def test_the_flag_fields_are_last_and_the_only_ones_with_defaults(self):
         fields = dataclasses.fields(ChatSettings)
         assert [f.name for f in fields] == [
             "groq_api_key",
             "daily_token_limit",
             "model",
             "contextualization_enabled",
+            "answer_tags_enabled",
         ]
         assert [f.default is dataclasses.MISSING for f in fields] == [
             True,
             True,
             True,
             False,
+            False,
         ]
-        assert fields[-1].default is False
+        assert [f.default for f in fields[-2:]] == [False, False]
 
     def test_enabling_by_hand_is_refused_while_not_approved(self):
         with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):
@@ -543,3 +546,100 @@ class TestDependencies:
         }
         assert "groq==1.7.0" in lines
         assert "langgraph==1.2.22" in lines
+
+
+# ---------------------------------------------------------------- answer tags flag (CP5)
+
+
+def tags_env(value):
+    return good_env(**{ENV_ANSWER_TAGS_ENABLED: value})
+
+
+def approve_tags(monkeypatch, approved=True):
+    """Test-only: stand in for the reviewed code change that would approve activation."""
+    monkeypatch.setattr(chat_config, "ANSWER_TAGS_ACTIVATION_APPROVED", approved)
+
+
+class TestAnswerTagsActivationLock:
+    def test_the_variable_name_and_the_locked_constant(self):
+        assert ENV_ANSWER_TAGS_ENABLED == "CHAT_ANSWER_TAGS_ENABLED"
+        assert chat_config.ANSWER_TAGS_ACTIVATION_APPROVED is False
+
+    @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize("value", [None, "false"])
+    def test_unset_and_false_are_disabled_whatever_the_lock_says(
+        self, monkeypatch, value, approved
+    ):
+        approve_tags(monkeypatch, approved)
+        assert load_chat_settings(tags_env(value)).answer_tags_enabled is False
+
+    def test_true_is_refused_while_the_lock_is_closed(self):
+        with pytest.raises(ChatConfigError) as info:
+            load_chat_settings(tags_env("true"))
+        assert ENV_ANSWER_TAGS_ENABLED in str(info.value)
+        assert "not approved" in str(info.value)
+
+    def test_true_is_enabled_only_with_the_lock_open(self, monkeypatch):
+        approve_tags(monkeypatch)
+        assert load_chat_settings(tags_env("true")).answer_tags_enabled is True
+
+    @pytest.mark.parametrize("approved", [1, "true", "True", None])
+    def test_only_the_literal_true_constant_approves(self, monkeypatch, approved):
+        approve_tags(monkeypatch, approved)
+        with pytest.raises(ChatConfigError, match="not approved"):
+            load_chat_settings(tags_env("true"))
+
+    @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize(
+        "value", ["", " ", "True", "TRUE", "true ", "1", "0", "yes", "on", True, False]
+    )
+    def test_any_other_value_is_rejected(self, monkeypatch, value, approved):
+        approve_tags(monkeypatch, approved)
+        with pytest.raises(ChatConfigError, match=ENV_ANSWER_TAGS_ENABLED):
+            load_chat_settings(tags_env(value))
+
+    def test_a_rejected_value_is_not_echoed(self):
+        with pytest.raises(ChatConfigError) as info:
+            load_chat_settings(tags_env("do-not-echo-this-value"))
+        assert "do-not-echo-this-value" not in str(info.value) + repr(info.value)
+
+    def test_building_settings_by_hand_cannot_bypass_the_lock(self):
+        with pytest.raises(ChatConfigError, match=ENV_ANSWER_TAGS_ENABLED):
+            ChatSettings(
+                SecretStr(KEY), 100000, DEFAULT_MODEL, answer_tags_enabled=True
+            )
+        disabled = load_chat_settings(good_env())
+        with pytest.raises(ChatConfigError, match="not approved"):
+            dataclasses.replace(disabled, answer_tags_enabled=True)
+
+    def test_a_non_bool_field_is_refused(self, monkeypatch):
+        approve_tags(monkeypatch)
+        with pytest.raises(ChatConfigError, match="answer_tags_enabled must be a bool"):
+            ChatSettings(SecretStr(KEY), 100000, DEFAULT_MODEL, answer_tags_enabled=1)
+
+    def test_the_two_locks_are_independent(self, monkeypatch):
+        approve_tags(monkeypatch)
+        with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):
+            load_chat_settings(flag_env("true"))
+        monkeypatch.undo()
+        approve_activation(monkeypatch)
+        with pytest.raises(ChatConfigError, match=ENV_ANSWER_TAGS_ENABLED):
+            load_chat_settings(tags_env("true"))
+
+    def test_the_central_settings_path_reads_the_variable(self, monkeypatch):
+        from app.core.config import Settings
+
+        monkeypatch.setitem(Settings.model_config, "env_file", None)
+        for name, value in {
+            "DATABASE_URL": "postgresql://x:x@127.0.0.1:1/none",
+            "SECRET_KEY": "k" * 40,
+            **good_env(),
+            ENV_ANSWER_TAGS_ENABLED: "true",
+        }.items():
+            monkeypatch.setenv(name, value)
+        with pytest.raises(ChatConfigError, match="not approved"):
+            load_chat_settings()
+        approve_tags(monkeypatch)
+        assert load_chat_settings().answer_tags_enabled is True
+        monkeypatch.delenv(ENV_ANSWER_TAGS_ENABLED)
+        assert load_chat_settings().answer_tags_enabled is False

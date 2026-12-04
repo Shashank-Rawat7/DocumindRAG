@@ -21,7 +21,15 @@ SHA_A = "a" * 64
 SHA_B = "b" * 64
 
 CONVERSATION_FIELDS = {"id", "title", "created_at", "updated_at"}
-MESSAGE_FIELDS = {"id", "seq", "role", "content", "created_at", "citations"}
+MESSAGE_FIELDS = {
+    "id",
+    "seq",
+    "role",
+    "content",
+    "created_at",
+    "citations",
+    "attribution",
+}
 CITATION_FIELDS = {
     "ordinal",
     "marker",
@@ -301,6 +309,7 @@ def test_messages_come_back_in_seq_order_with_their_citations(client, auth_heade
         (answer, 2, "assistant"),
     ]
     assert all(set(m) == MESSAGE_FIELDS for m in messages)
+    assert [m["attribution"] for m in messages] == [None, None]  # nothing stored
     assert messages[0]["content"] == "What is X?" and messages[0]["citations"] == []
     assert messages[1]["content"] == "X is Y [1] and Z [2]."
     citations = messages[1]["citations"]
@@ -319,6 +328,39 @@ def test_messages_come_back_in_seq_order_with_their_citations(client, auth_heade
         "source_sha256": SHA_B,
     }
     assert (citations[1]["page_start"], citations[1]["page_end"]) == (3, 4)
+
+
+def test_the_history_returns_the_stored_attribution_and_infers_none(
+    client, auth_headers
+):
+    conversation = add_conversation(user_id("alice@example.com"))
+    stored = [
+        ("documents", None),
+        ("general", None),  # valid in the database, so served as stored
+        ("unknown", None),
+        ("unlabelled", "no_citation"),
+        (None, None),
+    ]
+    for seq, (source, issue) in enumerate(stored, start=1):
+        # tag-like text: the response must come from the columns, not from this
+        content = "<<<ANSWER documents>>> text [1]"
+        message = add_message(conversation, seq, "assistant", content)
+        if source is not None:
+            execute(
+                "UPDATE messages SET answer_source = :s, answer_format = 'tags-v1',"
+                " attribution_issue = :i WHERE id = :m",
+                s=source,
+                i=issue,
+                m=message,
+            )
+
+    response = client.get(f"{API}/{conversation}/messages", headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    assert [m["attribution"] for m in response.json()] == [
+        None if source is None else {"source": source, "issue": issue}
+        for source, issue in stored
+    ]
 
 
 def test_messages_are_ordered_by_seq_not_by_insertion_or_time(client, auth_headers):

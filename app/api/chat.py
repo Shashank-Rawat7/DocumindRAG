@@ -65,15 +65,13 @@ from app.core.jsonl_recorder import EVENT_CHAT_ASK, NullRecorder, Recorder
 from app.core.observability_config import ObservabilityConfigError, get_recorder
 from app.core.rate_limit import limiter
 from app.crud.conversation import get_message_pair_with_citations
-from app.models.message import Message
-from app.models.message_citation import MessageCitation
 from app.rag.chat_idempotency import canonical_request_sha256
 from app.rag.chat_pipeline import Contextualizer, PipelineOutcome, run_chat_pipeline
 from app.rag.chat_provider import ChatProvider
 from app.rag.chat_request_registration import RegistrationOutcome, register_request
 from app.rag.embedder import Embedder
 from app.schemas.chat import AskAnsweredResponse, AskNoAnswerResponse, AskResponse
-from app.schemas.conversation import CitationResponse, MessageResponse
+from app.schemas.conversation import message_response
 
 logger = logging.getLogger("documind")
 
@@ -137,19 +135,6 @@ def _record(request: Request, owner_id: int, trace: _AskTrace, started: float) -
         )
     except Exception as exc:  # noqa: BLE001 - observability must never affect the response
         logger.warning("chat ask recording failed: %s", type(exc).__name__)
-
-
-def _message_response(
-    message: Message, citations: list[MessageCitation]
-) -> MessageResponse:
-    return MessageResponse(
-        id=message.id,
-        seq=message.seq,
-        role=message.role,
-        content=message.content,
-        created_at=message.created_at,
-        citations=[CitationResponse.model_validate(c) for c in citations],
-    )
 
 
 @router.post("/ask", response_model=AskResponse, responses=ASK)
@@ -282,6 +267,6 @@ def _answer(
         status="answered",
         replayed=replayed,
         conversation_id=stored.conversation_id,
-        user_message=_message_response(user, user_citations),
-        assistant_message=_message_response(assistant, assistant_citations),
+        user_message=message_response(user, user_citations),
+        assistant_message=message_response(assistant, assistant_citations),
     )

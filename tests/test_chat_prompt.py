@@ -22,12 +22,19 @@ from app.core.chat_config import (
     PROMPT_TOKEN_BUDGET,
 )
 from app.rag import chat_prompt
+from app.rag.chat_answer_tags import (
+    ELIGIBLE_SOURCES,
+    AnswerSource,
+    ParsedAnswer,
+    parse_tagged_answer,
+)
 from app.rag.chat_prompt import (
     MESSAGE_OVERHEAD_TOKENS,
     REQUEST_OVERHEAD_TOKENS,
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_V1,
     SYSTEM_PROMPT_V2,
+    SYSTEM_PROMPT_V3,
     BuiltPrompt,
     NoUsableContextError,
     PromptBuildError,
@@ -539,14 +546,15 @@ class TestPromptVersions:
         assert built.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
 
     @pytest.mark.parametrize(
-        "bad", ["", "V1", "v3", " v1", 1, b"v1", ["v1"], {"v1": 1}, True]
+        "bad", ["", "V1", "v4", " v1", 1, b"v1", ["v1"], {"v1": 1}, True]
     )
     def test_invalid_version_is_rejected(self, bad):
         with pytest.raises(PromptBuildError, match="prompt_version"):
             build_prompt("q", [make_chunk(1, "ok")], prompt_version=bad)
 
     @pytest.mark.parametrize(
-        ("name", "expected"), [("v1", SYSTEM_PROMPT_V1), ("v2", SYSTEM_PROMPT_V2)]
+        ("name", "expected"),
+        [("v1", SYSTEM_PROMPT_V1), ("v2", SYSTEM_PROMPT_V2), ("v3", SYSTEM_PROMPT_V3)],
     )
     def test_str_subclass_is_accepted(self, name, expected):
         class Version(str):
@@ -569,3 +577,87 @@ class TestPromptVersions:
     )
     def test_v2_states_the_abstention_sentences(self, sentence):
         assert f'"{sentence}"' in SYSTEM_PROMPT_V2
+
+
+# --- Prompt V3: tagged answers (CP5 step 2, not active) ---------------------------------
+
+V3_SHA256 = "0bb90c1283d71cecce225baddbaca4825342675eab60fb1c519a3d1a3f38a137"
+
+V3_ADDITION = """
+7. Return exactly one answer envelope, with no text outside it. Replace the line "Your answer goes here." with your answer; never copy that line:
+<<<ANSWER documents>>>
+Your answer goes here.
+<<<END ANSWER>>>
+8. Use the documents label when the provided sources support at least one substantive part of the answer. Cite every factual claim based on those sources. If the sources only partially answer the question, answer only the supported parts and clearly state what is not covered. Do not fill gaps using outside knowledge.
+9. Use the unknown label when the provided sources do not support any substantive part of the answer. In that case, provide an appropriate abstention and do not include citations.
+10. Use exactly one of these labels: documents or unknown. Do not repeat the envelope, add text outside it, or wrap it in a code fence. Keep the envelope markers exactly as shown.
+"""
+
+
+def _v3_example() -> str:
+    """The example envelope exactly as V3 shows it."""
+    start = SYSTEM_PROMPT_V3.index("<<<ANSWER ")
+    end = SYSTEM_PROMPT_V3.index("<<<END ANSWER>>>") + len("<<<END ANSWER>>>")
+    return SYSTEM_PROMPT_V3[start:end]
+
+
+class TestPromptV3:
+    def test_text_is_v1_plus_the_envelope_rules(self):
+        assert SYSTEM_PROMPT_V3 == SYSTEM_PROMPT_V1 + V3_ADDITION
+        assert _sha(SYSTEM_PROMPT_V3) == V3_SHA256
+        assert estimate_tokens(SYSTEM_PROMPT_V3) == 674
+
+    def test_v3_is_not_the_active_prompt(self):
+        assert SYSTEM_PROMPT is not SYSTEM_PROMPT_V3
+        built = build_prompt("q", [make_chunk(1, "ok")])
+        assert built.system_message == SYSTEM_PROMPT_V1
+
+    def test_selecting_v3_changes_only_the_system_message_and_estimate(self):
+        chunks = _golden_chunks()
+        v1 = build_prompt(GOLDEN_QUESTION, chunks)
+        v3 = build_prompt(GOLDEN_QUESTION, chunks, prompt_version="v3")
+        assert v3.system_message == SYSTEM_PROMPT_V3
+        assert v3.user_message == v1.user_message
+        assert v3.sources == v1.sources
+        assert v3.dropped_chunk_ids == v1.dropped_chunk_ids
+        assert v3.estimated_prompt_tokens == estimate_prompt_tokens(
+            SYSTEM_PROMPT_V3, v3.user_message
+        )
+        assert v3.estimated_prompt_tokens - v1.estimated_prompt_tokens == 346
+
+    @pytest.mark.parametrize("source", sorted(ELIGIBLE_SOURCES, key=lambda s: s.value))
+    def test_the_example_envelope_parses_with_each_permitted_label(self, source):
+        example = _v3_example().replace(
+            "<<<ANSWER documents>>>", f"<<<ANSWER {source.value}>>>"
+        )
+        assert parse_tagged_answer(example) == ParsedAnswer(
+            "Your answer goes here.", source
+        )
+
+    def test_only_documents_and_unknown_are_offered(self):
+        assert ELIGIBLE_SOURCES == {AnswerSource.DOCUMENTS, AnswerSource.UNKNOWN}
+        assert "labels: documents or unknown." in SYSTEM_PROMPT_V3
+        assert re.findall(r"<<<ANSWER ([^>]*)>>>", SYSTEM_PROMPT_V3) == ["documents"]
+        assert re.findall(r"Use the (\w+) label", SYSTEM_PROMPT_V3) == [
+            "documents",
+            "unknown",
+        ]
+        assert "general" not in SYSTEM_PROMPT_V3
+
+    def test_four_1800_character_english_chunks_fit_under_v3(self):
+        chunks = [make_chunk(i, prose(1800)) for i in range(4)]
+        built = build_prompt("what is described?", chunks, prompt_version="v3")
+        assert len(built.sources) == 4
+        assert built.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
+
+    @pytest.mark.parametrize(
+        ("chars", "v1_kept", "v3_kept"),
+        [(1803, 4, 4), (1804, 4, 3), (2039, 4, 3), (2040, 3, 3)],
+    )
+    def test_the_window_where_v3_keeps_one_source_fewer(self, chars, v1_kept, v3_kept):
+        chunks = [make_chunk(i, prose(chars)) for i in range(4)]
+        question = "what is described?"
+        v1 = build_prompt(question, chunks)
+        v3 = build_prompt(question, chunks, prompt_version="v3")
+        assert (len(v1.sources), len(v3.sources)) == (v1_kept, v3_kept)
+        assert v3.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET

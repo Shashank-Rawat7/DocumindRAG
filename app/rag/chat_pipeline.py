@@ -39,6 +39,11 @@ C8 services (publishing settles the attempt and the request in one transaction);
 legitimate way to see it here is a publish that committed between R1 and R3, which is re-read
 and reported as a replay. Anything else is reported as INCONSISTENT and nothing is written.
 
+Tagged answers (CP5) are used only when ``settings.answer_tags_enabled`` is on, which the
+activation lock in ``chat_config`` keeps off. Then ``prepare`` uses prompt V3, and publishing
+parses the envelope, resolves citations on the parsed body, attributes the answer and stores the
+attribution with the message. A replay returns what was stored and parses nothing.
+
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
 
 Contextualization (R5.3.4 Stage C) is optional and off unless a caller passes ``contextualizer``.
@@ -63,6 +68,7 @@ from app.core.chat_config import LEASE_SECONDS, TOP_K, ChatSettings
 from app.core.timing import chat_request_context, timed
 from app.models.chat_request_attempt import ChatRequestAttempt
 from app.rag import chat_error_codes as codes
+from app.rag.chat_answer_tags import attribute_answer, parse_tagged_answer
 from app.rag.chat_attempt_lifecycle import (
     TransitionOutcome,
     expire_stale_attempt,
@@ -125,6 +131,7 @@ __all__ = [
 logger = logging.getLogger("documind")
 
 _INT32_MAX: Final = 2_147_483_647
+_TAGGED_PROMPT_VERSION: Final = "v3"  # the prompt that asks for the answer envelope
 
 # The decision contract's vocabulary: the ``value`` of each enum member a decision carries.
 _USE_ORIGINAL: Final = "use_original"
@@ -589,6 +596,11 @@ def run_chat_pipeline(
     ``invalid_response`` if it is nothing but invalid markers outside code and whitespace,
     or is not storable.
 
+    With ``settings.answer_tags_enabled``, "the answer" above is the parsed text: the body of a
+    sound envelope, otherwise the raw reply, tags included (``parse_tagged_answer``). The same
+    two rules apply to that text. Attribution never fails a request: a claim that cannot be
+    accepted is stored as ``unlabelled`` with its issue.
+
     ``contextualizer`` (see ``Contextualizer``) adds one node after recovery; it is skipped
     for a question that is not storable, which ``prepare`` then fails as before. It is called
     with no transaction open, as ``contextualizer(db, owner_id=..., request_id=...,
@@ -697,7 +709,12 @@ def run_chat_pipeline(
                     )
                     counts["chunk_count"] = len(chunks)
             with timed("chat.prompt_build") as counts:
-                prompt = build_prompt(query, chunks)
+                if settings.answer_tags_enabled:
+                    prompt = build_prompt(
+                        query, chunks, prompt_version=_TAGGED_PROMPT_VERSION
+                    )
+                else:
+                    prompt = build_prompt(query, chunks)
                 counts["reservation_tokens"] = getattr(prompt, "reservation_tokens", None)
         except NoUsableContextError:
             return done(
@@ -891,9 +908,19 @@ def run_chat_pipeline(
         result = state["provider_result"]
         prompt = state["prompt"]
         attempt_id = state["attempt_id"]
+        attribution = None
         try:
             with timed("chat.citation_validation"):
-                resolved = resolve_citations(result.content, prompt.sources)
+                if settings.answer_tags_enabled:
+                    parsed = parse_tagged_answer(result.content)
+                    resolved = resolve_citations(parsed.text, prompt.sources)
+                    attribution = attribute_answer(
+                        parsed,
+                        citation_count=len(resolved.citations),
+                        invalid_marker_count=resolved.invalid_marker_count,
+                    )
+                else:
+                    resolved = resolve_citations(result.content, prompt.sources)
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             logger.error(
                 "chat pipeline request_id=%s citations %s",
@@ -915,6 +942,8 @@ def run_chat_pipeline(
                 db, owner_id, request_id, attempt_id, codes.INVALID_RESPONSE, result
             )
         usage = result.usage
+        # Passed only when there is one: without tags the call is exactly what it was.
+        tagged = {} if attribution is None else {"attribution": attribution}
         try:
             with timed("chat.persist.publish"):
                 published = publish_success(
@@ -930,6 +959,7 @@ def run_chat_pipeline(
                     else None,
                     citations=resolved.citations,
                     retrieved_chunks=tuple(source.chunk for source in prompt.sources),
+                    **tagged,
                 )
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             _rollback_if_open(db)
@@ -942,6 +972,14 @@ def run_chat_pipeline(
         outcome = published.outcome
         if outcome is PublishOutcome.PUBLISHED:
             logger.info("chat pipeline request_id=%s answered", request_id)
+            if attribution is not None:
+                issue = attribution.attribution_issue
+                logger.info(
+                    "chat pipeline request_id=%s answer_source=%s attribution_issue=%s",
+                    request_id,
+                    attribution.answer_source.value,
+                    None if issue is None else issue.value,
+                )
             return PipelineResult(PipelineOutcome.ANSWERED, published=published)
         if outcome is PublishOutcome.ALREADY_SUCCEEDED:
             return _stored_replay(db, owner_id, request_id)

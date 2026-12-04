@@ -46,6 +46,12 @@ MIGRATION_7 = "e9749572298d"   # chat_requests, chat_request_attempts
 MIGRATION_8 = "c4f1a7d92b60"   # attempt status 'rejected' (three CHECKs)
 MIGRATION_9 = "a7d3e5f10c48"   # message_citations
 MIGRATION_10 = "d5b9e2a71c64"  # attempt purpose (generation / rewrite)
+MIGRATION_11 = "51f6dc6e031b"  # answer metadata on messages
+ANSWER_METADATA_CHECKS = {
+    "ck_messages_answer_metadata_consistent",
+    "ck_messages_attribution_issue_consistent",
+    "ck_messages_answer_source_valid",
+}
 CITATION_TABLE = "message_citations"
 
 CHAT_TABLES_6 = ["conversations", "messages"]
@@ -575,6 +581,61 @@ def test_c7_round_trip_drops_only_chat_data_and_keeps_c1_data_and_pgvector(migra
     assert current_revision(engine) == MIGRATION_10
     assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10
 
+    # 3i. Migration #11 adds the answer metadata: existing rows stay NULL and only the three
+    #     CHECKs of messages appear.
+    run_alembic("upgrade", MIGRATION_11)
+    assert current_revision(engine) == MIGRATION_11
+    assert chat_6_content(engine) == chat_6_before
+    metadata = text(
+        "SELECT answer_source, answer_format, attribution_issue FROM messages ORDER BY id")
+    with engine.connect() as conn:
+        assert [tuple(r) for r in conn.execute(metadata)] == [(None, None, None)] * 2
+    snapshot_11 = schema_snapshot(engine, ALL_CHAT_TABLES)
+    assert set(snapshot_11["messages"]["checks"]) - set(
+        snapshot_10["messages"]["checks"]) == ANSWER_METADATA_CHECKS
+    for key in ("primary_key", "uniques", "foreign_keys", "indexes"):
+        assert snapshot_11["messages"][key] == snapshot_10["messages"][key]
+    assert {t: s for t, s in snapshot_11.items() if t != "messages"} == {
+        t: s for t, s in snapshot_10.items() if t != "messages"}
+
+    # 3j. The database rejects inconsistent metadata (each statement is rolled back).
+    set_metadata = text(
+        "UPDATE messages SET answer_source = :s, answer_format = :f, attribution_issue = :i "
+        "WHERE id = :id")
+    user_id, answer_id = chat["user_message"], chat["assistant_message"]
+    for row_id, source, fmt, issue in [
+        (user_id, "documents", "tags-v1", None),
+        (answer_id, "documents", None, None),
+        (answer_id, None, "tags-v1", None),
+        (answer_id, None, None, "no_citation"),
+        (answer_id, "unlabelled", "tags-v1", None),
+        (answer_id, "documents", "tags-v1", "no_citation"),
+        (answer_id, "web", "tags-v1", None),
+    ]:
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(set_metadata, {"id": row_id, "s": source, "f": fmt, "i": issue})
+
+    # 3k. Downgrade #11 refuses while a message has metadata and changes nothing.
+    stored = {"id": answer_id, "s": "unlabelled", "f": "tags-v1", "i": "no_citation"}
+    with engine.begin() as conn:
+        conn.execute(set_metadata, stored)
+    code, output = run_alembic_expecting_failure("downgrade", MIGRATION_10)
+    assert code != 0
+    assert "cannot downgrade" in output and "answer metadata" in output
+    assert current_revision(engine) == MIGRATION_11
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_11
+    with engine.connect() as conn:
+        assert tuple(conn.execute(metadata).all()[1]) == (stored["s"], stored["f"], stored["i"])
+
+    # 3l. Without metadata, downgrade #11 restores #10 exactly.
+    with engine.begin() as conn:
+        conn.execute(set_metadata, {"id": answer_id, "s": None, "f": None, "i": None})
+    run_alembic("downgrade", MIGRATION_10)
+    assert current_revision(engine) == MIGRATION_10
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10
+    assert "answer_source" not in {c["name"] for c in inspect(engine).get_columns("messages")}
+    assert chat_6_content(engine) == chat_6_before
+
     # 4. Downgrade #10, #9, #8 and #7: request and attempt data is LOST (by design); chat 6 data survives.
     run_alembic("downgrade", MIGRATION_6)
     assert current_revision(engine) == MIGRATION_6
@@ -602,12 +663,12 @@ def test_c7_round_trip_drops_only_chat_data_and_keeps_c1_data_and_pgvector(migra
 
     # 6. Re-upgrade to head: all four tables return EMPTY, identical in structure.
     run_alembic("upgrade", "head")
-    assert current_revision(engine) == MIGRATION_10
+    assert current_revision(engine) == MIGRATION_11
     assert set(ALL_CHAT_TABLES) <= table_names(engine)
     assert CITATION_TABLE in table_names(engine)
     for table in [*ALL_CHAT_TABLES, CITATION_TABLE]:
         assert row_count(engine, table) == 0, table               # nothing came back
-    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_10  # names, FKs, indexes
+    assert schema_snapshot(engine, ALL_CHAT_TABLES) == snapshot_11  # names, FKs, indexes
     assert_c1_data_intact(engine, c1, installed_version)
 
     # 7. The re-created constraints still bite: a terminal attempt with a NULL charge fails
