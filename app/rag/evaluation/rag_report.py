@@ -296,6 +296,7 @@ C11_RUNTIME_MODULES = (
     "app.core.chat_config",
     "app.core.config",
     "app.core.database",
+    "app.core.timing",
     "app.models",
     "app.models.chat_request",
     "app.models.chat_request_attempt",

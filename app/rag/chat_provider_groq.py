@@ -40,6 +40,7 @@ Live checks belong to C9.7.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Final
 
 import groq
@@ -52,6 +53,7 @@ from app.core.chat_config import (
     PROVIDER_TIMEOUT_SECONDS,
     ChatSettings,
 )
+from app.core.timing import log_timing, timed
 from app.rag import chat_error_codes as codes
 from app.rag.chat_provider import (
     ProviderResult,
@@ -139,6 +141,40 @@ def normalize_body(body: object) -> ProviderResult:
     return completed(content, usage)
 
 
+# Groq's usage block reports these durations in seconds, next to the token counts.
+_PROVIDER_TIMINGS: Final = (
+    ("queue_time", "groq.provider.queue"),
+    ("prompt_time", "groq.provider.prompt"),
+    ("completion_time", "groq.provider.completion"),
+    ("total_time", "groq.provider.total"),
+)
+
+
+def _log_provider_timings(body: object) -> None:
+    """Log whichever provider-reported durations are present. Never raises.
+
+    Only ``usage`` is read, and only finite non-negative numbers and int token counts leave it.
+    """
+    try:
+        usage = body.get("usage") if isinstance(body, dict) else None
+        if not isinstance(usage, dict):
+            return
+        for field, stage in _PROVIDER_TIMINGS:
+            seconds = usage.get(field)
+            if type(seconds) not in (int, float):
+                continue
+            if not math.isfinite(seconds) or seconds < 0:
+                continue
+            log_timing(
+                stage,
+                seconds * 1000,
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+            )
+    except Exception:  # noqa: BLE001 - timing must never change the result
+        pass
+
+
 def _check_messages(system_message: object, user_message: object) -> None:
     for text in (system_message, user_message):
         if type(text) is not str or not text.strip():
@@ -202,21 +238,23 @@ class GroqChatProvider:
     ) -> ProviderResult:
         """Send one request and classify it. Callers validate the arguments first."""
         try:
-            raw: Any = self._client.chat.completions.with_raw_response.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system_message},
-                    {"role": "user", "content": user_message},
-                ],
-                temperature=TEMPERATURE,
-                max_completion_tokens=max_completion_tokens,
-                reasoning_effort=REASONING_EFFORT,
-                stream=False,
-            )
+            with timed("groq.request"):
+                raw: Any = self._client.chat.completions.with_raw_response.create(
+                    model=self._model,
+                    messages=[
+                        {"role": "system", "content": system_message},
+                        {"role": "user", "content": user_message},
+                    ],
+                    temperature=TEMPERATURE,
+                    max_completion_tokens=max_completion_tokens,
+                    reasoning_effort=REASONING_EFFORT,
+                    stream=False,
+                )
             try:
                 body = raw.http_response.json()
             except ValueError:
                 return unusable()
         except groq.APIError as exc:
             return classify_exception(exc)
+        _log_provider_timings(body)
         return normalize_body(body)

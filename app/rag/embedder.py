@@ -28,10 +28,12 @@ import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any
 
 import numpy as np
 
+from app.core.timing import log_timing, timed
 from app.rag.token_offsets import OffsetMapping, map_token_offsets
 
 EMBEDDING_DIM = 384
@@ -110,8 +112,10 @@ Loader = Callable[[EmbedderConfig], tuple[Any, Any]]   # -> (tokenizer, model)
 def load_pinned_model(config: EmbedderConfig) -> tuple[Any, Any]:
     """Load the pinned tokenizer and model from the local cache only."""
     try:
-        import torch
-        from transformers import AutoModel, AutoTokenizer
+        with timed("embedder.import_torch"):
+            import torch
+        with timed("embedder.import_transformers"):
+            from transformers import AutoModel, AutoTokenizer
     except ImportError as exc:
         raise EmbedderUnavailableError(
             f"embedding dependencies are not importable ({type(exc).__name__})"
@@ -119,14 +123,16 @@ def load_pinned_model(config: EmbedderConfig) -> tuple[Any, Any]:
 
     common = dict(revision=config.revision, local_files_only=True, trust_remote_code=False)
     try:
-        tokenizer = AutoTokenizer.from_pretrained(config.model_id, **common)
-        model = AutoModel.from_pretrained(
-            config.model_id,
-            use_safetensors=True,
-            dtype=torch.float32,
-            attn_implementation=ATTN_IMPLEMENTATION,
-            **common,
-        )
+        with timed("embedder.load_tokenizer"):
+            tokenizer = AutoTokenizer.from_pretrained(config.model_id, **common)
+        with timed("embedder.load_weights"):
+            model = AutoModel.from_pretrained(
+                config.model_id,
+                use_safetensors=True,
+                dtype=torch.float32,
+                attn_implementation=ATTN_IMPLEMENTATION,
+                **common,
+            )
     except (OSError, ValueError, ImportError) as exc:
         raise EmbedderUnavailableError(
             f"cannot load {config.model_id}@{config.revision} from the local cache "
@@ -151,6 +157,7 @@ class Embedder:
         self._tokenizer: Any = None
         self._model: Any = None
         self._attn_implementation: str | None = None
+        self._forward_done = False                # timing only: guarded by _inference_lock
 
     @property
     def config(self) -> EmbedderConfig:
@@ -267,7 +274,8 @@ class Embedder:
         """float32 array of shape (384,), L2-normalised."""
         if type(text) is not str:
             raise EmbeddingInputError("text must be a str")
-        return self._embed([QUERY_PREFIX + text])[0]
+        with timed("query_embed.total"):
+            return self._embed([QUERY_PREFIX + text], timing_prefix="query_embed")[0]
 
     # ----- loading -----
 
@@ -275,10 +283,14 @@ class Embedder:
         model = self._model
         if model is not None:
             return self._tokenizer, model
+        queued = perf_counter()
         with self._load_lock:
+            log_timing("embedder.load_lock_wait", (perf_counter() - queued) * 1000)
             if self._model is None:
-                tokenizer, model = self._loader(self._config)
-                attn = _validate_loaded(tokenizer, model)
+                with timed("embedder.load_total"):
+                    tokenizer, model = self._loader(self._config)
+                    with timed("embedder.validate"):
+                        attn = _validate_loaded(tokenizer, model)
                 self._tokenizer = tokenizer
                 self._attn_implementation = attn
                 self._model = model          # set last: the lock-free fast path checks it
@@ -286,14 +298,27 @@ class Embedder:
 
     # ----- inference -----
 
-    def _embed(self, prefixed_texts: list[str]) -> np.ndarray:
+    def _embed(
+        self, prefixed_texts: list[str], *, timing_prefix: str | None = None
+    ) -> np.ndarray:
+        """``timing_prefix`` turns on per-call timing (queries only; passages would flood the log)."""
         tokenizer, model = self._ensure_loaded()
+        traced = timing_prefix is not None
+        queued = perf_counter()
         with self._inference_lock:
-            encoded = [self._encode(tokenizer, text) for text in prefixed_texts]
+            if traced:
+                log_timing(f"{timing_prefix}.lock_wait", (perf_counter() - queued) * 1000)
+            with timed(f"{timing_prefix}.tokenize", enabled=traced) as counts:
+                encoded = [self._encode(tokenizer, text) for text in prefixed_texts]
+                counts["token_count"] = sum(len(ids) for ids in encoded)
             for index, ids in enumerate(encoded):
                 if len(ids) > MAX_INPUT_TOKENS:
                     raise EmbeddingInputTooLongError(index, len(ids))
-            vectors = self._run_model(model, tokenizer.pad_token_id, encoded)
+            # The first forward pass of this instance is logged once, from either path.
+            with timed("embedder.first_forward", enabled=not self._forward_done):
+                with timed(f"{timing_prefix}.forward", enabled=traced):
+                    vectors = self._run_model(model, tokenizer.pad_token_id, encoded)
+            self._forward_done = True
         _check_output(vectors, len(prefixed_texts))
         return vectors
 

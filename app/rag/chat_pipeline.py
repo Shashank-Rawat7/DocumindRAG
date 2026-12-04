@@ -60,6 +60,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.chat_config import LEASE_SECONDS, TOP_K, ChatSettings
+from app.core.timing import chat_request_context, timed
 from app.models.chat_request_attempt import ChatRequestAttempt
 from app.rag import chat_error_codes as codes
 from app.rag.chat_attempt_lifecycle import (
@@ -443,7 +444,8 @@ def _fail_without_attempt(
     kind: FailureKind | None = None,
 ) -> PipelineResult:
     """``fail_request``: no attempt of this worker is running, so nothing is charged."""
-    failed = fail_request(db, owner_id, request_id, code)
+    with timed("chat.persist.fail_request"):
+        failed = fail_request(db, owner_id, request_id, code)
     if failed.outcome is FailOutcome.FAILED:
         logger.info("chat pipeline request_id=%s failed code=%s", request_id, code)
         return PipelineResult(
@@ -466,15 +468,16 @@ def _fail_after_generation(
 ) -> PipelineResult:
     """Settle this worker's started attempt (usage if reported, else reservation) and fail."""
     usage = result.usage if result is not None else None
-    settled = fail_request_after_generation(
-        db,
-        owner_id,
-        request_id,
-        attempt_id,
-        code,
-        usage.prompt_tokens if usage is not None else None,
-        usage.completion_tokens if usage is not None else None,
-    )
+    with timed("chat.persist.fail_after_generation"):
+        settled = fail_request_after_generation(
+            db,
+            owner_id,
+            request_id,
+            attempt_id,
+            code,
+            usage.prompt_tokens if usage is not None else None,
+            usage.completion_tokens if usage is not None else None,
+        )
     if settled.outcome is FailAfterGenerationOutcome.FAILED:
         logger.info("chat pipeline request_id=%s failed code=%s", request_id, code)
         return PipelineResult(PipelineOutcome.FAILED, error_code=code)
@@ -606,8 +609,9 @@ def run_chat_pipeline(
     A raised exception from ``provider.generate`` is settled as UNCERTAIN / ``internal_error``.
     Retrieval and generation never run inside a database transaction: the question is embedded
     first (D11), retrieval is one short read-only transaction, and the session must arrive with
-    no transaction open. Nothing is logged but ids, outcome names, exception class names and
-    the number of invalid citation markers.
+    no transaction open. Nothing is logged but ids, outcome names, exception class names, the
+    number of invalid citation markers and, on the ``documind.timing`` logger, stage names,
+    durations, an ok/error status and whole-number counts.
     """
     _check_id("owner_id", owner_id)
     _check_id("request_id", request_id)
@@ -618,7 +622,9 @@ def run_chat_pipeline(
         return {"route": "end", "result": result}
 
     def recover(state: _State) -> dict[str, Any]:
-        mapped = _recovery_to_result(recover_request(db, owner_id, request_id))
+        with timed("chat.recovery"):
+            recovered = recover_request(db, owner_id, request_id)
+        mapped = _recovery_to_result(recovered)
         if mapped is not None:
             return done(mapped)
         if contextualizer is not None and _is_storable(question):
@@ -678,16 +684,21 @@ def run_chat_pipeline(
             )
         try:
             engine = embedder if embedder is not None else get_embedder()
-            vector = engine.embed_query(query)  # no transaction is open here (D11)
-            with db.begin():
-                chunks = retrieve_chunks(
-                    db,
-                    owner_id=owner_id,
-                    query_vector=vector,
-                    embedding_id=engine.embedding_id,
-                    top_k=TOP_K,
-                )
-            prompt = build_prompt(query, chunks)
+            with timed("chat.embedding"):
+                vector = engine.embed_query(query)  # no transaction is open here (D11)
+            with timed("chat.retrieval") as counts:
+                with db.begin():
+                    chunks = retrieve_chunks(
+                        db,
+                        owner_id=owner_id,
+                        query_vector=vector,
+                        embedding_id=engine.embedding_id,
+                        top_k=TOP_K,
+                    )
+                    counts["chunk_count"] = len(chunks)
+            with timed("chat.prompt_build") as counts:
+                prompt = build_prompt(query, chunks)
+                counts["reservation_tokens"] = getattr(prompt, "reservation_tokens", None)
         except NoUsableContextError:
             return done(
                 _fail_without_attempt(db, owner_id, request_id, codes.NO_CONTEXT)
@@ -734,14 +745,15 @@ def run_chat_pipeline(
 
     def start(state: _State) -> dict[str, Any]:
         prompt = state["prompt"]
-        started = start_attempt(
-            db,
-            owner_id,
-            request_id,
-            reserved_tokens=prompt.reservation_tokens,
-            daily_limit_tokens=settings.daily_token_limit,
-            lease_seconds=LEASE_SECONDS,
-        )
+        with timed("chat.quota_reservation"):
+            started = start_attempt(
+                db,
+                owner_id,
+                request_id,
+                reserved_tokens=prompt.reservation_tokens,
+                daily_limit_tokens=settings.daily_token_limit,
+                lease_seconds=LEASE_SECONDS,
+            )
         outcome = started.outcome
         if outcome is AttemptStartOutcome.STARTED:
             return {"route": "mark_started", "attempt_id": started.attempt_id}
@@ -785,7 +797,8 @@ def run_chat_pipeline(
     def mark_started(state: _State) -> dict[str, Any]:
         attempt_id = state["attempt_id"]
         try:
-            marked = mark_llm_started(db, attempt_id)
+            with timed("chat.persist.mark_started"):
+                marked = mark_llm_started(db, attempt_id)
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             _rollback_if_open(db)
             logger.error(
@@ -800,10 +813,9 @@ def run_chat_pipeline(
 
     def _abort_before_call(attempt_id: int) -> PipelineResult:
         # Only a still-unstarted attempt can be failed here. Otherwise leave it to lease expiry.
-        if (
-            fail_before_call(db, attempt_id, codes.INTERNAL_ERROR)
-            is TransitionOutcome.APPLIED
-        ):
+        with timed("chat.persist.fail_before_call"):
+            failed_before = fail_before_call(db, attempt_id, codes.INTERNAL_ERROR)
+        if failed_before is TransitionOutcome.APPLIED:
             return _fail_without_attempt(
                 db, owner_id, request_id, codes.INTERNAL_ERROR, FailureKind.UNEXPECTED
             )
@@ -816,7 +828,8 @@ def run_chat_pipeline(
     def generate(state: _State) -> dict[str, Any]:
         prompt = state["prompt"]
         try:
-            result = provider.generate(prompt.system_message, prompt.user_message)
+            with timed("chat.llm_invocation"):
+                result = provider.generate(prompt.system_message, prompt.user_message)
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             # Uncertain: the call may have been billed. Reservation stays charged.
             logger.error(
@@ -848,9 +861,10 @@ def run_chat_pipeline(
                 )
             )
         if action is SettlementAction.MARK_REJECTED:
-            rejected = reject_and_fail_request(
-                db, owner_id, request_id, attempt_id, result.error_code
-            )
+            with timed("chat.persist.reject"):
+                rejected = reject_and_fail_request(
+                    db, owner_id, request_id, attempt_id, result.error_code
+                )
             if rejected.outcome is RejectOutcome.REJECTED:
                 return done(
                     PipelineResult(PipelineOutcome.FAILED, error_code=result.error_code)
@@ -859,7 +873,8 @@ def run_chat_pipeline(
                 return done(_stored_replay(db, owner_id, request_id))
             return done(_stopped(f"reject={rejected.outcome.value}"))
         # MARK_RATE_LIMITED
-        marked = mark_rate_limited(db, attempt_id, codes.PROVIDER_RATE_LIMITED)
+        with timed("chat.persist.mark_rate_limited"):
+            marked = mark_rate_limited(db, attempt_id, codes.PROVIDER_RATE_LIMITED)
         if marked is not TransitionOutcome.APPLIED:
             return done(_stopped(f"rate_limited={marked.value}"))
         if state.get("retried") or result.retry_after_ms is None:
@@ -868,7 +883,8 @@ def run_chat_pipeline(
                     db, owner_id, request_id, codes.PROVIDER_RATE_LIMITED
                 )
             )
-        sleep(result.retry_after_ms / 1000)  # no transaction open, no attempt running
+        with timed("chat.rate_limit_wait"):
+            sleep(result.retry_after_ms / 1000)  # no transaction open, no attempt running
         return {"route": "start", "retried": True}
 
     def _publish(state: _State) -> PipelineResult:
@@ -876,7 +892,8 @@ def run_chat_pipeline(
         prompt = state["prompt"]
         attempt_id = state["attempt_id"]
         try:
-            resolved = resolve_citations(result.content, prompt.sources)
+            with timed("chat.citation_validation"):
+                resolved = resolve_citations(result.content, prompt.sources)
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             logger.error(
                 "chat pipeline request_id=%s citations %s",
@@ -899,20 +916,21 @@ def run_chat_pipeline(
             )
         usage = result.usage
         try:
-            published = publish_success(
-                db,
-                owner_id,
-                request_id,
-                attempt_id,
-                user_content=question,
-                assistant_content=resolved.text,
-                prompt_tokens=usage.prompt_tokens if usage is not None else None,
-                completion_tokens=usage.completion_tokens
-                if usage is not None
-                else None,
-                citations=resolved.citations,
-                retrieved_chunks=tuple(source.chunk for source in prompt.sources),
-            )
+            with timed("chat.persist.publish"):
+                published = publish_success(
+                    db,
+                    owner_id,
+                    request_id,
+                    attempt_id,
+                    user_content=question,
+                    assistant_content=resolved.text,
+                    prompt_tokens=usage.prompt_tokens if usage is not None else None,
+                    completion_tokens=usage.completion_tokens
+                    if usage is not None
+                    else None,
+                    citations=resolved.citations,
+                    retrieved_chunks=tuple(source.chunk for source in prompt.sources),
+                )
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             _rollback_if_open(db)
             logger.error(
@@ -962,5 +980,8 @@ def run_chat_pipeline(
     targets = {**{name: name for name in nodes}, "end": END}
     for name in nodes:
         graph.add_conditional_edges(name, lambda state: state["route"], targets)
-    final = graph.compile().invoke({"retried": False})
+    with chat_request_context(request_id), timed("chat.graph_execution"):
+        with timed("chat.graph_compile"):
+            compiled = graph.compile()
+        final = compiled.invoke({"retried": False})
     return final["result"]
