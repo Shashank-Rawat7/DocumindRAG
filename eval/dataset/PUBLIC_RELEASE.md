@@ -63,8 +63,8 @@ sha256sum path/to/file
 
 ## Status of the E1.7 pilot
 
-The E1.7 pilot was a validity pilot. It is **not** the official V1 baseline, and the official baseline has not
-been created yet.
+The E1.7 pilot was a validity pilot. It is **not** the official V1 baseline. The official V1 baseline was
+completed, accepted and frozen on 2026-11-27.
 
 ## Limitations of the frozen dataset
 
