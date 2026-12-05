@@ -14,6 +14,7 @@ from pydantic import SecretStr
 
 from app.core import chat_config
 from app.core.chat_config import (
+    ANSWER_TAGS_PROMPT_TOKEN_BUDGET,
     DEFAULT_MODEL,
     ENV_ANSWER_TAGS_ENABLED,
     ENV_CONTEXTUALIZATION_ENABLED,
@@ -25,6 +26,7 @@ from app.core.chat_config import (
     MAX_COMPLETION_TOKENS,
     MAX_DAILY_TOKEN_LIMIT,
     MAX_REQUEST_RESERVATION,
+    MAX_TAGGED_REQUEST_RESERVATION,
     PER_REQUEST_TOKEN_CEILING,
     PROMPT_TOKEN_BUDGET,
     PROVIDER_TIMEOUT_SECONDS,
@@ -451,6 +453,20 @@ class TestConstants:
             == 4524
         )
 
+    def test_the_tagged_budget_applies_beside_the_untouched_untagged_one(self):
+        assert (PROMPT_TOKEN_BUDGET, ANSWER_TAGS_PROMPT_TOKEN_BUDGET) == (3500, 3846)
+        assert (
+            MAX_TAGGED_REQUEST_RESERVATION
+            == ANSWER_TAGS_PROMPT_TOKEN_BUDGET + MAX_COMPLETION_TOKENS
+            == 4870
+        )
+        assert MAX_TAGGED_REQUEST_RESERVATION <= PER_REQUEST_TOKEN_CEILING == 6000
+        # why the two features cannot be enabled together
+        assert (
+            chat_config.MAX_REWRITE_RESERVATION + MAX_TAGGED_REQUEST_RESERVATION
+            > PER_REQUEST_TOKEN_CEILING
+        )
+
     def test_lease_outlasts_the_provider_timeout_with_margin(self):
         assert LEASE_SECONDS >= PROVIDER_TIMEOUT_SECONDS + LEASE_MARGIN_SECONDS
 
@@ -481,6 +497,7 @@ class TestConstants:
             ("PROMPT_TOKEN_BUDGET", 5000),
             ("MAX_REQUEST_RESERVATION", PER_REQUEST_TOKEN_CEILING + 1),
             ("MAX_REWRITE_RESERVATION", PER_REQUEST_TOKEN_CEILING),
+            ("MAX_TAGGED_REQUEST_RESERVATION", PER_REQUEST_TOKEN_CEILING + 1),
         ],
     )
     def test_invariant_check_fires_when_violated(self, monkeypatch, name, value):
@@ -491,6 +508,59 @@ class TestConstants:
             )
         with pytest.raises(RuntimeError):
             chat_config._check_constants()
+
+
+class TestAnswerTagsAndContextualization:
+    """Both locks are opened here only; the build keeps both closed."""
+
+    @pytest.fixture
+    def unlocked(self, monkeypatch):
+        monkeypatch.setattr(chat_config, "ANSWER_TAGS_ACTIVATION_APPROVED", True)
+        monkeypatch.setattr(chat_config, "CONTEXTUALIZATION_ACTIVATION_APPROVED", True)
+
+    def test_both_together_are_refused_by_the_loader(self, unlocked):
+        env = good_env(
+            **{ENV_ANSWER_TAGS_ENABLED: "true", ENV_CONTEXTUALIZATION_ENABLED: "true"}
+        )
+        with pytest.raises(ChatConfigError, match="cannot both be enabled"):
+            load_chat_settings(env)
+
+    def test_both_together_are_refused_when_built_directly(self, unlocked):
+        with pytest.raises(ChatConfigError, match="cannot both be enabled"):
+            ChatSettings(
+                SecretStr("k"),
+                100000,
+                "m",
+                contextualization_enabled=True,
+                answer_tags_enabled=True,
+            )
+
+    @pytest.mark.parametrize(
+        "name", [ENV_ANSWER_TAGS_ENABLED, ENV_CONTEXTUALIZATION_ENABLED]
+    )
+    def test_each_alone_is_accepted(self, unlocked, name):
+        load_chat_settings(good_env(**{name: "true"}))
+
+    def test_direct_construction_cannot_bypass_the_tagged_daily_limit(self, unlocked):
+        def build(limit):
+            return ChatSettings(SecretStr("k"), limit, "m", answer_tags_enabled=True)
+
+        assert build(MAX_TAGGED_REQUEST_RESERVATION).daily_token_limit == 4870
+        with pytest.raises(ChatConfigError, match="at least 4870"):
+            build(MAX_TAGGED_REQUEST_RESERVATION - 1)
+        with pytest.raises(ChatConfigError, match="at least 4870"):
+            dataclasses.replace(build(4870), daily_token_limit=4869)
+
+    def test_tags_raise_the_smallest_daily_limit(self, unlocked):
+        env = good_env(**{ENV_ANSWER_TAGS_ENABLED: "true"})
+        env[ENV_DAILY_TOKEN_LIMIT] = str(MAX_TAGGED_REQUEST_RESERVATION)
+        assert load_chat_settings(env).daily_token_limit == 4870
+        env[ENV_DAILY_TOKEN_LIMIT] = str(MAX_TAGGED_REQUEST_RESERVATION - 1)
+        with pytest.raises(ChatConfigError, match="at least 4870"):
+            load_chat_settings(env)
+        # without tags the same limit is still accepted
+        del env[ENV_ANSWER_TAGS_ENABLED]
+        assert load_chat_settings(env).daily_token_limit == 4869
 
 
 def _run_python(code: str) -> subprocess.CompletedProcess:

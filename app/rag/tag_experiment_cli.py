@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from app.core.chat_config import MAX_COMPLETION_TOKENS, PROMPT_TOKEN_BUDGET
+from app.core.chat_config import MAX_COMPLETION_TOKENS
 from app.rag import (
     chat_answer_tags,
     chat_citations,
@@ -726,7 +726,9 @@ def build_identity(
         },
         "messages_sha256": hashlib.sha256(messages.encode()).hexdigest(),
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
-        "prompt_token_budget": PROMPT_TOKEN_BUDGET,
+        "prompt_token_budget": {
+            name: chat_prompt.prompt_token_budget(name) for name in experiment.VARIANTS
+        },
         "max_calls": max_calls,
         "max_tokens": max_tokens,
     }

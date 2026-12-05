@@ -17,6 +17,7 @@ from math import ceil
 import pytest
 
 from app.core.chat_config import (
+    ANSWER_TAGS_PROMPT_TOKEN_BUDGET,
     MAX_COMPLETION_TOKENS,
     MAX_REQUEST_RESERVATION,
     PROMPT_TOKEN_BUDGET,
@@ -42,6 +43,7 @@ from app.rag.chat_prompt import (
     build_prompt,
     estimate_prompt_tokens,
     estimate_tokens,
+    prompt_token_budget,
 )
 from app.rag.retrieval import RetrievedChunk
 
@@ -386,12 +388,45 @@ class TestErrors:
         with pytest.raises(PromptBuildError):
             build_prompt(bad, [make_chunk(1, "ok")])
 
-    @pytest.mark.parametrize(
-        "bad", [0, -1, True, 1.5, "100", PROMPT_TOKEN_BUDGET + 1, None]
-    )
+    @pytest.mark.parametrize("bad", [0, -1, True, 1.5, "100", PROMPT_TOKEN_BUDGET + 1])
     def test_bad_budget(self, bad):
         with pytest.raises(PromptBuildError):
             build_prompt("q", [make_chunk(1, "ok")], token_budget=bad)
+
+    def test_each_version_has_its_own_budget(self):
+        assert [prompt_token_budget(v) for v in (None, "v1", "v2", "v3")] == [
+            3500,
+            3500,
+            3500,
+            3846,
+        ]
+        chunks = [make_chunk(1, "ok")]
+        build_prompt("q", chunks, token_budget=3846, prompt_version="v3")
+        with pytest.raises(PromptBuildError, match="to 3846"):
+            build_prompt("q", chunks, token_budget=3847, prompt_version="v3")
+        with pytest.raises(PromptBuildError, match="to 3500"):
+            build_prompt("q", chunks, token_budget=3501, prompt_version="v1")
+
+    def test_the_v3_budget_adds_exactly_the_longer_system_prompt(self):
+        """The estimate is additive, so this equality gives parity for every input."""
+        overhead = estimate_tokens(SYSTEM_PROMPT_V3) - estimate_tokens(SYSTEM_PROMPT_V1)
+        assert overhead == ANSWER_TAGS_PROMPT_TOKEN_BUDGET - PROMPT_TOKEN_BUDGET == 346
+
+    def test_v1_and_v3_keep_the_same_sources_at_any_size(self):
+        rng = random.Random(7)
+        for _ in range(200):
+            chunks = [
+                make_chunk(i, prose(rng.randrange(50, 5000)))
+                for i in range(rng.randrange(1, 6))
+            ]
+            kept = []
+            for version in ("v1", "v3"):
+                try:
+                    built = build_prompt("q?", chunks, prompt_version=version)
+                    kept.append(built.user_message)
+                except NoUsableContextError:
+                    kept.append(None)
+            assert kept[0] == kept[1]
 
     def test_budget_at_the_maximum_is_allowed(self):
         build_prompt("q", [make_chunk(1, "ok")], token_budget=PROMPT_TOKEN_BUDGET)
@@ -648,16 +683,18 @@ class TestPromptV3:
         chunks = [make_chunk(i, prose(1800)) for i in range(4)]
         built = build_prompt("what is described?", chunks, prompt_version="v3")
         assert len(built.sources) == 4
-        assert built.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
+        assert built.estimated_prompt_tokens <= ANSWER_TAGS_PROMPT_TOKEN_BUDGET
 
     @pytest.mark.parametrize(
         ("chars", "v1_kept", "v3_kept"),
-        [(1803, 4, 4), (1804, 4, 3), (2039, 4, 3), (2040, 3, 3)],
+        # 1804 to 2039 characters is where V3 kept one source fewer under the V1 budget
+        [(1803, 4, 4), (1804, 4, 4), (2039, 4, 4), (2040, 3, 3)],
     )
-    def test_the_window_where_v3_keeps_one_source_fewer(self, chars, v1_kept, v3_kept):
+    def test_v3_keeps_what_v1_keeps(self, chars, v1_kept, v3_kept):
         chunks = [make_chunk(i, prose(chars)) for i in range(4)]
         question = "what is described?"
         v1 = build_prompt(question, chunks)
         v3 = build_prompt(question, chunks, prompt_version="v3")
         assert (len(v1.sources), len(v3.sources)) == (v1_kept, v3_kept)
-        assert v3.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
+        assert v1.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
+        assert v3.estimated_prompt_tokens <= ANSWER_TAGS_PROMPT_TOKEN_BUDGET

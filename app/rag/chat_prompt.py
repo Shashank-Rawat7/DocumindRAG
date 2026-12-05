@@ -41,7 +41,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from app.core.chat_config import MAX_COMPLETION_TOKENS, PROMPT_TOKEN_BUDGET
+from app.core.chat_config import (
+    ANSWER_TAGS_PROMPT_TOKEN_BUDGET,
+    MAX_COMPLETION_TOKENS,
+    PROMPT_TOKEN_BUDGET,
+)
 from app.rag.retrieval import RetrievedChunk
 
 # --- Estimator (heuristic; integer arithmetic only) -------------------------------------
@@ -157,6 +161,11 @@ _PROMPT_VERSIONS: Mapping[str, str] = MappingProxyType(
     {"v1": SYSTEM_PROMPT_V1, "v2": SYSTEM_PROMPT_V2, "v3": SYSTEM_PROMPT_V3}
 )
 
+# Versions whose budget differs from PROMPT_TOKEN_BUDGET.
+_PROMPT_BUDGETS: Mapping[str, int] = MappingProxyType(
+    {"v3": ANSWER_TAGS_PROMPT_TOKEN_BUDGET}
+)
+
 _MAX_SOURCES = 99
 _RUN_OF_ANGLES = re.compile(r"<{3,}|>{3,}")
 _BRACKETED_NUMBER = re.compile(r"\[([0-9]{1,3})\]")
@@ -222,15 +231,18 @@ def _render_user_message(question: str, source_blocks: Sequence[str]) -> str:
     )
 
 
-def _check_budget(token_budget: object) -> int:
-    if (
-        type(token_budget) is not int
-        or token_budget < 1
-        or token_budget > PROMPT_TOKEN_BUDGET
-    ):
-        raise PromptBuildError(
-            f"token_budget must be an integer from 1 to {PROMPT_TOKEN_BUDGET}"
-        )
+def prompt_token_budget(prompt_version: str | None = None) -> int:
+    """The default and largest estimated-token budget of ``prompt_version``."""
+    _select_system_prompt(prompt_version)  # refuses an unknown version
+    return _PROMPT_BUDGETS.get(prompt_version, PROMPT_TOKEN_BUDGET)
+
+
+def _check_budget(token_budget: object, prompt_version: str | None) -> int:
+    ceiling = prompt_token_budget(prompt_version)
+    if token_budget is None:
+        return ceiling
+    if type(token_budget) is not int or token_budget < 1 or token_budget > ceiling:
+        raise PromptBuildError(f"token_budget must be an integer from 1 to {ceiling}")
     return token_budget
 
 
@@ -269,7 +281,7 @@ def build_prompt(
     question: str,
     chunks: Sequence[RetrievedChunk],
     *,
-    token_budget: int = PROMPT_TOKEN_BUDGET,
+    token_budget: int | None = None,
     prompt_version: str | None = None,
 ) -> BuiltPrompt:
     """Build the prompt from ranked chunks under a hard estimated-token budget.
@@ -282,9 +294,11 @@ def build_prompt(
 
     ``prompt_version`` selects the system prompt: ``None`` (the default) is the active
     ``SYSTEM_PROMPT``; ``"v1"``, ``"v2"`` or ``"v3"`` names one explicitly.
+
+    ``token_budget`` defaults to, and may not exceed, ``prompt_token_budget(prompt_version)``.
     """
-    budget = _check_budget(token_budget)
     system_prompt = _select_system_prompt(prompt_version)
+    budget = _check_budget(token_budget, prompt_version)
     clean_question = _neutralize_delimiters(_check_question(question))
     ranked = _check_chunks(chunks)
     if not ranked:

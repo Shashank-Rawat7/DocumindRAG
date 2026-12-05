@@ -59,6 +59,9 @@ DEFAULT_MODEL = "openai/gpt-oss-20b"
 TOP_K = 4
 MAX_COMPLETION_TOKENS = 1024
 PROMPT_TOKEN_BUDGET = 3500
+# CP5: the budget of the tagged prompt (V3) only. The extra 346 tokens are the estimated cost of
+# V3's longer system prompt, so V3 keeps exactly the chunks V1 keeps. A test pins the difference.
+ANSWER_TAGS_PROMPT_TOKEN_BUDGET = 3846
 PROVIDER_TIMEOUT_SECONDS = 30
 LEASE_SECONDS = 60
 # A 429 is retried once only if Groq's retry-after is present and within [0, this] seconds.
@@ -67,12 +70,16 @@ RETRY_AFTER_MAX_SECONDS = 15
 # The reservation is estimate(full prompt) + MAX_COMPLETION_TOKENS, and the estimate is
 # capped by PROMPT_TOKEN_BUDGET, so no request reserves more than this.
 MAX_REQUEST_RESERVATION = PROMPT_TOKEN_BUDGET + MAX_COMPLETION_TOKENS
+# The same bound with answer tags on.
+MAX_TAGGED_REQUEST_RESERVATION = ANSWER_TAGS_PROMPT_TOKEN_BUDGET + MAX_COMPLETION_TOKENS
 # Per-request sanity ceiling (NOT a TPM safeguard; see the module docstring).
 PER_REQUEST_TOKEN_CEILING = 6000
 # Largest reservation of the one question-rewrite attempt (R5): its prompt limit 1200 plus
 # its completion limit 256. A request's rewrite reservation plus one generation reservation
 # must fit PER_REQUEST_TOKEN_CEILING. This limits RESERVATIONS only: billed usage can exceed
 # a reservation, because the prompt estimate is heuristic.
+# A rewrite plus a TAGGED generation does not fit the ceiling, so answer tags and
+# contextualization cannot be enabled together (see ``ChatSettings``).
 MAX_REWRITE_RESERVATION = 1456
 # Margin the lease must keep over the provider timeout.
 LEASE_MARGIN_SECONDS = 15
@@ -83,6 +90,10 @@ MAX_DAILY_TOKEN_LIMIT = 2**31 - 1
 _DAILY_LIMIT_PATTERN = re.compile(r"[1-9][0-9]*")
 _MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:\-]{0,99}")
 _WHITESPACE = re.compile(r"\s")
+_BOTH_ENABLED = (
+    f"{ENV_ANSWER_TAGS_ENABLED} and {ENV_CONTEXTUALIZATION_ENABLED} cannot both be enabled: "
+    "their combined reservations exceed the per-request ceiling"
+)
 
 
 class ChatConfigError(Exception):
@@ -122,6 +133,16 @@ class ChatSettings:
                 f"invalid chat configuration: {ENV_ANSWER_TAGS_ENABLED} cannot be "
                 "enabled: answer tags activation is not approved in this build"
             )
+        if self.answer_tags_enabled and self.contextualization_enabled:
+            raise ChatConfigError(f"invalid chat configuration: {_BOTH_ENABLED}")
+        if self.answer_tags_enabled and (
+            type(self.daily_token_limit) is not int
+            or self.daily_token_limit < MAX_TAGGED_REQUEST_RESERVATION
+        ):
+            raise ChatConfigError(
+                f"invalid chat configuration: {ENV_DAILY_TOKEN_LIMIT} must be at least "
+                f"{MAX_TAGGED_REQUEST_RESERVATION} when {ENV_ANSWER_TAGS_ENABLED} is on"
+            )
 
 
 def _check_constants() -> None:
@@ -138,7 +159,13 @@ def _check_constants() -> None:
         raise RuntimeError(
             "rewrite plus generation reservation exceeds the per-request ceiling"
         )
-    if MAX_DAILY_TOKEN_LIMIT < MAX_REQUEST_RESERVATION:
+    if MAX_TAGGED_REQUEST_RESERVATION > PER_REQUEST_TOKEN_CEILING:
+        raise RuntimeError(
+            "maximum tagged request reservation exceeds the per-request ceiling"
+        )
+    if MAX_DAILY_TOKEN_LIMIT < max(
+        MAX_REQUEST_RESERVATION, MAX_TAGGED_REQUEST_RESERVATION
+    ):
         raise RuntimeError("daily limit bound is below the maximum request reservation")
 
 
@@ -313,6 +340,18 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
     model = _read_model(raw_model, problems)
     contextualization = _read_contextualization_enabled(raw_contextualization, problems)
     answer_tags = _read_answer_tags_enabled(raw_answer_tags, problems)
+    if answer_tags and contextualization:
+        problems.append(_BOTH_ENABLED)
+    # _read_daily_limit checked the untagged minimum; tags raise it.
+    if (
+        answer_tags
+        and daily_limit is not None
+        and daily_limit < MAX_TAGGED_REQUEST_RESERVATION
+    ):
+        problems.append(
+            f"{ENV_DAILY_TOKEN_LIMIT} must be at least {MAX_TAGGED_REQUEST_RESERVATION} "
+            f"when {ENV_ANSWER_TAGS_ENABLED} is on"
+        )
     if problems or daily_limit is None or api_key is None or model is None:
         raise ChatConfigError("invalid chat configuration: " + "; ".join(problems))
     return ChatSettings(

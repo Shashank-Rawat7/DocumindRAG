@@ -19,7 +19,8 @@ it appears, Markdown code included. A second opening or closing line is therefor
 an answer that quotes the format on a line of its own is downgraded rather than guessed at.
 The same text later in a line is ordinary content.
 
-When the envelope is broken, the whole raw answer is returned unchanged.
+When the envelope is broken, the parser returns the whole raw answer unchanged. What happens to
+it is the caller's rule: see ``ENVELOPE_FAILURES``.
 
 What an accepted label means
 ----------------------------
@@ -62,6 +63,21 @@ class AttributionIssue(str, Enum):
     NO_CITATION = "no_citation"
     UNEXPECTED_CITATION = "unexpected_citation"
 
+
+# Every issue parse_tagged_answer can report: there is no sound, non-empty envelope. The
+# pipeline publishes nothing for these when answer tags are on, and the experiment scores them
+# unpublishable. Claim failures are not here: their body is sound and is published unlabelled.
+ENVELOPE_FAILURES: Final = frozenset(
+    {
+        AttributionIssue.MISSING_ENVELOPE,
+        AttributionIssue.MALFORMED_TAG,
+        AttributionIssue.UNCLOSED_ENVELOPE,
+        AttributionIssue.DUPLICATE_TAG,
+        AttributionIssue.TEXT_OUTSIDE_ENVELOPE,
+        AttributionIssue.UNKNOWN_TAG,
+        AttributionIssue.EMPTY_BODY,
+    }
+)
 
 # What a model's tag may name.
 CLAIMABLE_SOURCES: Final = frozenset(

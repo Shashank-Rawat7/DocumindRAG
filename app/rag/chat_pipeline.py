@@ -41,8 +41,8 @@ and reported as a replay. Anything else is reported as INCONSISTENT and nothing 
 
 Tagged answers (CP5) are used only when ``settings.answer_tags_enabled`` is on, which the
 activation lock in ``chat_config`` keeps off. Then ``prepare`` uses prompt V3, and publishing
-parses the envelope, resolves citations on the parsed body, attributes the answer and stores the
-attribution with the message. A replay returns what was stored and parses nothing.
+parses the envelope (failing the request when there is no sound one), resolves citations on the
+parsed body, attributes the answer and stores the attribution with the message. A replay returns what was stored and parses nothing.
 
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
 
@@ -68,7 +68,11 @@ from app.core.chat_config import LEASE_SECONDS, TOP_K, ChatSettings
 from app.core.timing import chat_request_context, timed
 from app.models.chat_request_attempt import ChatRequestAttempt
 from app.rag import chat_error_codes as codes
-from app.rag.chat_answer_tags import attribute_answer, parse_tagged_answer
+from app.rag.chat_answer_tags import (
+    ENVELOPE_FAILURES,
+    attribute_answer,
+    parse_tagged_answer,
+)
 from app.rag.chat_attempt_lifecycle import (
     TransitionOutcome,
     expire_stale_attempt,
@@ -596,10 +600,11 @@ def run_chat_pipeline(
     ``invalid_response`` if it is nothing but invalid markers outside code and whitespace,
     or is not storable.
 
-    With ``settings.answer_tags_enabled``, "the answer" above is the parsed text: the body of a
-    sound envelope, otherwise the raw reply, tags included (``parse_tagged_answer``). The same
-    two rules apply to that text. Attribution never fails a request: a claim that cannot be
-    accepted is stored as ``unlabelled`` with its issue.
+    With ``settings.answer_tags_enabled``, a reply without a sound, non-empty envelope
+    (``ENVELOPE_FAILURES``) fails as ``invalid_response``: nothing of it is published, usage is
+    charged as for any other unusable reply, and a replay returns the same failure. Otherwise
+    "the answer" above is the envelope's body, and the same two rules apply to it. Attribution
+    never fails a request: a claim that cannot be accepted is stored as ``unlabelled``.
 
     ``contextualizer`` (see ``Contextualizer``) adds one node after recovery; it is skipped
     for a question that is not storable, which ``prepare`` then fails as before. It is called
@@ -908,7 +913,7 @@ def run_chat_pipeline(
         result = state["provider_result"]
         prompt = state["prompt"]
         attempt_id = state["attempt_id"]
-        attribution = None
+        parsed = attribution = None
         try:
             with timed("chat.citation_validation"):
                 if settings.answer_tags_enabled:
@@ -929,6 +934,16 @@ def run_chat_pipeline(
             )
             return _fail_after_generation(
                 db, owner_id, request_id, attempt_id, codes.INTERNAL_ERROR, result
+            )
+        # Tags on and no usable envelope: nothing is published, so no raw tag reaches a user.
+        if parsed is not None and parsed.issue in ENVELOPE_FAILURES:
+            logger.warning(
+                "chat pipeline request_id=%s envelope_issue=%s",
+                request_id,
+                parsed.issue.value,
+            )
+            return _fail_after_generation(
+                db, owner_id, request_id, attempt_id, codes.INVALID_RESPONSE, result
             )
         if resolved.invalid_marker_count:
             # A syntactic count only: not a measure of grounding or hallucination.

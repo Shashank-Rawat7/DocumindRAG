@@ -19,10 +19,14 @@ from app.core import chat_config
 from app.core.chat_config import ChatSettings
 from app.rag import chat_error_codes as codes
 from app.rag import chat_pipeline as pipeline
-from app.rag.chat_answer_tags import AnswerSource, AttributionIssue
+from app.rag.chat_answer_tags import (
+    ENVELOPE_FAILURES,
+    AnswerSource,
+    AttributionIssue,
+    parse_tagged_answer,
+)
 from app.rag.chat_attempt_lifecycle import TransitionOutcome
 from app.rag.chat_attempt_start import AttemptStartOutcome
-from app.rag.chat_citations import resolve_citations
 from app.rag.chat_prompt import SYSTEM_PROMPT_V1, SYSTEM_PROMPT_V3, build_prompt
 from app.rag.chat_provider import ProviderResult, ProviderResultKind, ProviderUsage
 from app.rag.chat_request_finalization import (
@@ -87,6 +91,7 @@ class Services:
     def __init__(self, monkeypatch):
         self.published = []
         self.failed = []
+        self.failed_usage = []
         self.reserved = []
         self.recovery = pipeline.RecoveryResult(pipeline.RecoveryOutcome.PROCEED)
         for name in (
@@ -117,9 +122,10 @@ class Services:
         return SimpleNamespace(outcome=PublishOutcome.PUBLISHED)
 
     def fail_request_after_generation(
-        self, db, owner_id, request_id, attempt_id, code, *a
+        self, db, owner_id, request_id, attempt_id, code, *usage
     ):
         self.failed.append(code)
+        self.failed_usage.append(usage)
         return SimpleNamespace(outcome=FailAfterGenerationOutcome.FAILED)
 
 
@@ -214,8 +220,6 @@ def test_on_uses_prompt_v3_and_reserves_for_it(monkeypatch, services):
         # general is ineligible: never stored as general, never turned into unknown
         (envelope("Paris.", "general"), "Paris.", U, I.SOURCE_NOT_ELIGIBLE, []),
         (envelope("From [1].", "general"), "From [1].", U, I.SOURCE_NOT_ELIGIBLE, [1]),
-        (envelope("Hm.", "web"), envelope("Hm.", "web"), U, I.UNKNOWN_TAG, []),
-        ("Plain [2].", "Plain [2].", U, I.MISSING_ENVELOPE, [2]),
         # the body, not the tags, decides what is code
         (envelope("    [1]\n[2]"), "    [1]\n[2]", D, None, [2]),
     ],
@@ -232,10 +236,8 @@ def test_what_is_published(monkeypatch, services, reply, text, source, issue, ma
 @pytest.mark.parametrize(
     "reply",
     [
-        envelope(""),
         envelope("   "),
         envelope("[9]"),  # marker-only body: the same rule as without tags
-        "[9]",  # no envelope: the raw reply is only an invalid marker
     ],
 )
 def test_the_existing_publishability_rules_apply_to_the_parsed_text(
@@ -249,23 +251,58 @@ def test_the_existing_publishability_rules_apply_to_the_parsed_text(
     assert services.published == [] and services.failed == [codes.INVALID_RESPONSE]
 
 
-# A broken envelope has no body to speak of: the parser (unchanged) returns the whole raw reply.
-# The tag line is then ordinary text, so the reply is not "only invalid markers" and the
-# unchanged rule publishes it, even though nothing in it answers the question.
-@pytest.mark.parametrize(
-    ("reply", "issue"),
-    [
-        ("<<<ANSWER documents>>>\n[9]", I.UNCLOSED_ENVELOPE),
-        ("<<<ANSWER documents>>>", I.UNCLOSED_ENVELOPE),
-        ("[9]\n<<<END ANSWER>>>", I.MALFORMED_TAG),
-    ],
-)
-def test_a_broken_envelope_publishes_the_raw_tags(monkeypatch, services, reply, issue):
-    resolved = resolve_citations(reply, build_prompt(QUESTION, CHUNKS).sources)
-    assert resolved.only_invalid_markers is False  # why: the tags count as content
-    result, _ = run(monkeypatch, reply)
+# No sound envelope: nothing of the reply is published (the parser itself is unchanged).
+BROKEN = [
+    ("Plain [2].", I.MISSING_ENVELOPE),
+    ("<<<answer documents>>>\nA [1].\n<<<end answer>>>", I.MISSING_ENVELOPE),
+    ("**<<<ANSWER documents>>>**\nA [1].", I.MISSING_ENVELOPE),
+    ("<<<ANSWER documents>>>\n[9]", I.UNCLOSED_ENVELOPE),
+    ("<<<ANSWER documents>>>", I.UNCLOSED_ENVELOPE),
+    ("[9]\n<<<END ANSWER>>>", I.MALFORMED_TAG),
+    (envelope("A [1].") + "\n<<<END ANSWER>>>", I.DUPLICATE_TAG),
+    ("Sure.\n" + envelope("A [1]."), I.TEXT_OUTSIDE_ENVELOPE),
+    (envelope("Hm.", "web"), I.UNKNOWN_TAG),
+    (envelope(""), I.EMPTY_BODY),
+]
+
+
+def test_every_parser_issue_fails_closed_and_no_claim_issue_does():
+    claim_issues = {
+        I.SOURCE_NOT_ELIGIBLE,
+        I.INVALID_CITATION,
+        I.NO_CITATION,
+        I.UNEXPECTED_CITATION,
+    }
+    assert ENVELOPE_FAILURES == set(I) - claim_issues
+    assert {issue for _, issue in BROKEN} == ENVELOPE_FAILURES
+
+
+@pytest.mark.parametrize(("reply", "issue"), BROKEN)
+def test_a_broken_envelope_publishes_nothing(
+    monkeypatch, services, caplog, reply, issue
+):
+    caplog.set_level(logging.INFO, logger="documind")
+    assert parse_tagged_answer(reply).issue is issue
+    result, provider = run(monkeypatch, reply)
+    assert (result.outcome, result.error_code) == (
+        pipeline.PipelineOutcome.FAILED,
+        codes.INVALID_RESPONSE,
+    )
+    assert services.published == [] and services.failed == [codes.INVALID_RESPONSE]
+    # charged like any other unusable reply: the reported usage, one provider call
+    assert services.failed_usage == [(USAGE.prompt_tokens, USAGE.completion_tokens)]
+    assert len(provider.calls) == 1
+    messages = [r.getMessage() for r in caplog.records]
+    assert f"chat pipeline request_id=2 envelope_issue={issue.value}" in messages
+
+
+@pytest.mark.parametrize("reply", ["Plain [2].", "<<<ANSWER documents>>>\nA [1]."])
+def test_without_tags_the_same_reply_is_still_published_raw(
+    monkeypatch, services, reply
+):
+    result, _ = run(monkeypatch, reply, tags=False)
     assert result.outcome is pipeline.PipelineOutcome.ANSWERED
-    assert stored(services) == (reply, U, issue, [])  # persisted byte for byte
+    assert services.published[0]["assistant_content"] == reply
 
 
 def test_a_parser_failure_is_an_internal_error(monkeypatch, services):

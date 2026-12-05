@@ -17,7 +17,13 @@ from app.rag.chat_prompt import SYSTEM_PROMPT_V1, SYSTEM_PROMPT_V3
 from app.rag.chat_provider import completed
 from tests.chat_fakes import ScriptedProvider
 from tests.chat_invariants import assert_every_request_valid
-from tests.chat_pipeline_db import make_request, make_user, request_row, rows
+from tests.chat_pipeline_db import (
+    attempt_history,
+    make_request,
+    make_user,
+    request_row,
+    rows,
+)
 from tests.test_chat_pipeline import SETTINGS, USAGE, make_world, run
 
 
@@ -89,13 +95,6 @@ def test_flag_off_leaves_all_three_columns_null(owner):
             "source_not_eligible",
             [],
         ),
-        (
-            "<<<ANSWER documents>>>\n[9]",  # broken: the raw reply, tags included
-            "<<<ANSWER documents>>>\n[9]",
-            "unlabelled",
-            "unclosed_envelope",
-            [],
-        ),
     ],
 )
 def test_the_answer_its_metadata_and_citations_are_stored(
@@ -109,6 +108,27 @@ def test_the_answer_its_metadata_and_citations_are_stored(
     assert assistant == ("assistant", text, source, "tags-v1", issue)
     assert markers() == cited
     assert request_row(rid).status == "succeeded"
+    assert_every_request_valid()
+
+
+@pytest.mark.parametrize(
+    "reply", ["Plain [1].", "<<<ANSWER documents>>>\n[9]", envelope("A [1].", "web")]
+)
+def test_a_broken_envelope_stores_a_charged_failure_that_replays(owner, tags_on, reply):
+    rid, _, result = ask(owner, reply, tags_on)
+    assert (result.outcome, result.error_code) == (
+        PipelineOutcome.FAILED,
+        codes.INVALID_RESPONSE,
+    )
+    assert messages() == [] and markers() == []
+    stored = request_row(rid)
+    assert (stored.status, stored.error_code) == ("failed", codes.INVALID_RESPONSE)
+    [attempt] = attempt_history(rid)
+    assert attempt.charged_tokens == USAGE.prompt_tokens + USAGE.completion_tokens
+    provider = ScriptedProvider([])
+    replayed = run(owner, rid, provider, settings=tags_on)
+    assert replayed.outcome is PipelineOutcome.REPLAYED_FAILURE
+    assert replayed.error_code == codes.INVALID_RESPONSE and provider.calls == []
     assert_every_request_valid()
 
 

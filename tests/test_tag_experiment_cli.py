@@ -161,7 +161,7 @@ def test_dry_run_is_the_default_and_touches_nothing(
     text = "\n".join(lines)
     assert f"provider calls planned: {calls}" in text
     assert "no provider was created and nothing was written" in text
-    assert "budget-01      4/3         documents/unknown" in text
+    assert "budget-01      3/3         unknown/unknown" in text
     assert list(tmp_path.iterdir()) == []
 
 
@@ -534,6 +534,7 @@ def test_full_run_writes_evidence_scores_and_summary(tmp_path):
     assert len((tmp_path / cli.SCORES_NAME).read_text().splitlines()) == 144
     manifest = json.loads((tmp_path / cli.MANIFEST_NAME).read_text())["identity"]
     assert manifest["cases_sha256"] == CASES_HASH and manifest["provider"] == FACTS
+    assert manifest["prompt_token_budget"] == {"v1": 3500, "v3": 3846}
     assert not (tmp_path / cli.LOCK_NAME).exists()
     schedule = cli.build_schedule(CASES, 2)
     assert started(tmp_path) == [c.key for c in schedule]
