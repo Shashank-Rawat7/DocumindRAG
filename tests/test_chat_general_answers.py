@@ -159,6 +159,7 @@ def test_the_central_settings_supply_the_flag(monkeypatch):
         chat_contextualization_enabled=None,
         chat_answer_tags_enabled=None,
         chat_general_answers_enabled="true",
+        chat_history_enabled=None,
     )
     monkeypatch.setattr(config, "load_settings", lambda: central)
     with pytest.raises(ChatConfigError, match=ENV_GENERAL_ANSWERS_ENABLED):

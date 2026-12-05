@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     chat_contextualization_enabled: str | None = None
     chat_answer_tags_enabled: str | None = None
     chat_general_answers_enabled: str | None = None
+    chat_history_enabled: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -395,6 +395,7 @@ class TestContextualizationFlagOnDirectConstruction:
             "contextualization_enabled",
             "answer_tags_enabled",
             "general_answers_enabled",
+            "history_enabled",
         ]
         assert [f.default is dataclasses.MISSING for f in fields] == [
             True,
@@ -403,8 +404,9 @@ class TestContextualizationFlagOnDirectConstruction:
             False,
             False,
             False,
+            False,
         ]
-        assert [f.default for f in fields[-3:]] == [False, False, False]
+        assert [f.default for f in fields[-4:]] == [False, False, False, False]
 
     def test_enabling_by_hand_is_refused_while_not_approved(self):
         with pytest.raises(ChatConfigError, match=ENV_CONTEXTUALIZATION_ENABLED):

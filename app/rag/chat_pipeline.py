@@ -53,6 +53,13 @@ document that cannot be searched, or the setting off, still fails as ``no_contex
 
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
 
+Conversation history (CP4) is optional and off unless a caller passes ``history``, which the
+API does only while ``settings.history_enabled`` is on (locked off). The reader is called after
+the prompt without history has been built, with the room its sources leave, so history never
+changes retrieval or which chunks are rendered. Any failure keeps the prompt without history.
+A replay reads no history. The current turn is not in it: messages are stored only on publish.
+This module imports no history module; ``HistoryReader`` defines what it accepts.
+
 Contextualization (R5.3.4 Stage C) is optional and off unless a caller passes ``contextualizer``.
 This module has no dependency on any contextualization module. What it accepts is defined here,
 structurally, by ``Contextualizer`` and ``ContextDecisionContract``.
@@ -100,8 +107,10 @@ from app.rag.chat_prompt import (
     BuiltPrompt,
     NoUsableContextError,
     PromptBuildError,
+    add_history,
     build_general_prompt,
     build_prompt,
+    history_room,
 )
 from app.rag.chat_provider import (
     ChatProvider,
@@ -131,6 +140,7 @@ __all__ = [
     "ContextRewriteContract",
     "Contextualizer",
     "FailureKind",
+    "HistoryReader",
     "PipelineArgumentError",
     "PipelineOutcome",
     "PipelineResult",
@@ -394,6 +404,16 @@ class Contextualizer(Protocol):
     ) -> ContextDecisionContract: ...
 
 
+class HistoryReader(Protocol):
+    """Returns the formatted history block of the request's conversation, or "".
+
+    Called with no transaction open on ``db``, and must leave none open. ``token_budget`` is
+    the most the block may cost by ``estimate_tokens``.
+    """
+
+    def __call__(self, db: Session, *, owner_id: int, token_budget: int) -> str: ...
+
+
 class _State(TypedDict, total=False):
     route: str
     result: PipelineResult
@@ -594,6 +614,36 @@ def _read_decision(
     return None
 
 
+def _with_history(
+    db: Session,
+    owner_id: int,
+    request_id: int,
+    prompt: BuiltPrompt,
+    history: HistoryReader,
+) -> BuiltPrompt:
+    """``prompt`` with the conversation history if it can be had, otherwise ``prompt``.
+
+    History is never a reason to fail a request. A failed rollback does propagate.
+    """
+    try:
+        room = history_room(prompt)
+        if room < 1:
+            return prompt
+        block = history(db, owner_id=owner_id, token_budget=room)
+        if db.in_transaction():
+            logger.warning(
+                "chat pipeline request_id=%s history left_transaction_open", request_id
+            )
+        elif type(block) is str and block:
+            return add_history(prompt, block)
+    except Exception as exc:  # noqa: BLE001 - answer without history
+        logger.warning(
+            "chat pipeline request_id=%s history %s", request_id, type(exc).__name__
+        )
+    _rollback_if_open(db)
+    return prompt
+
+
 def run_chat_pipeline(
     db: Session,
     *,
@@ -605,6 +655,7 @@ def run_chat_pipeline(
     embedder: Embedder | None = None,
     sleep: Callable[[float], None] = time.sleep,
     contextualizer: Contextualizer | None = None,
+    history: HistoryReader | None = None,
 ) -> PipelineResult:
     """Answer one registered request. Every call runs recovery first, so replays are safe.
 
@@ -651,6 +702,10 @@ def run_chat_pipeline(
     contextualizer is rolled back and the call is STOPPED; neither goes on with the original
     question. An exception from the contextualizer propagates unchanged, after any transaction
     it left open is rolled back.
+
+    ``history`` (see ``HistoryReader``) adds earlier turns to the prompt, within the same
+    prompt budget. Retrieval, source markers, citations and what is published are unchanged;
+    the reservation grows with the larger prompt.
 
     A raised exception from ``provider.generate`` is settled as UNCERTAIN / ``internal_error``.
     Retrieval and generation never run inside a database transaction: the question is embedded
@@ -803,6 +858,8 @@ def run_chat_pipeline(
                     FailureKind.UNEXPECTED,
                 )
             )
+        if history is not None:
+            prompt = _with_history(db, owner_id, request_id, prompt, history)
         return {"route": "start", "prompt": prompt, "general": general}
 
     def start(state: _State) -> dict[str, Any]:

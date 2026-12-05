@@ -4,7 +4,8 @@ The endpoint is thin glue. Everything else already exists and is reused unchange
 
     C10.3 dependencies   authentication, body and question validation, conversation ownership,
                          Idempotency-Key, readiness, embedder, per-request provider, and the
-                         contextualizer (None while contextualization is disabled)
+                         contextualizer (None while contextualization is disabled), and the history
+                         reader (None while history is disabled or no conversation is given)
     register_request     the idempotency record (one INSERT ... ON CONFLICT, own transaction)
     run_chat_pipeline    recovery, quota, retrieval, generation, publication (C9)
     chat_errors          the fixed public status and text of every failure
@@ -50,6 +51,7 @@ from app.api.chat_deps import (
     owned_ask,
     ready_settings,
     request_contextualizer,
+    request_history,
     request_idempotency_key,
 )
 from app.api.chat_errors import (
@@ -66,7 +68,12 @@ from app.core.observability_config import ObservabilityConfigError, get_recorder
 from app.core.rate_limit import limiter
 from app.crud.conversation import get_message_pair_with_citations
 from app.rag.chat_idempotency import canonical_request_sha256
-from app.rag.chat_pipeline import Contextualizer, PipelineOutcome, run_chat_pipeline
+from app.rag.chat_pipeline import (
+    Contextualizer,
+    HistoryReader,
+    PipelineOutcome,
+    run_chat_pipeline,
+)
 from app.rag.chat_provider import ChatProvider
 from app.rag.chat_request_registration import RegistrationOutcome, register_request
 from app.rag.embedder import Embedder
@@ -148,6 +155,7 @@ def ask(
     provider: ChatProvider = Depends(chat_provider),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
     contextualizer: Contextualizer | None = Depends(request_contextualizer),  # noqa: B008
+    history: HistoryReader | None = Depends(request_history),  # noqa: B008
 ):
     """Answer a question, replay a finished request, or report why there is no answer.
 
@@ -159,7 +167,7 @@ def ask(
     trace = _AskTrace(conversation_id=ctx.conversation_id)
     try:
         response = _answer(
-            trace, ctx, key, settings, embedder, provider, db, contextualizer
+            trace, ctx, key, settings, embedder, provider, db, contextualizer, history
         )
         trace.http_status = 200
         return response
@@ -190,6 +198,7 @@ def _answer(
     provider: ChatProvider,
     db: Session,
     contextualizer: Contextualizer | None,
+    history: HistoryReader | None,
 ) -> AskResponse:
     registered = register_request(
         db,
@@ -216,6 +225,7 @@ def _answer(
         settings=settings,
         embedder=embedder,
         contextualizer=contextualizer,
+        history=history,
     )
     replayed = result.outcome in _REPLAYED
     trace.outcome = result.outcome.value

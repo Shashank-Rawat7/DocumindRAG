@@ -13,6 +13,7 @@ raised by an earlier step means no later step ever runs.
               chat_embedder         the lazy get_embedder() singleton (no model load here)
               chat_provider         one provider per request, closed in teardown
                 request_contextualizer None unless contextualization is enabled; same provider
+              request_history        None unless history is enabled and a conversation is given
 
 FastAPI resolves a dependency's own sub-dependencies before it reports body-schema errors, so
 authentication runs first: an unauthenticated caller gets 401 even with a malformed body, and
@@ -58,7 +59,7 @@ from app.rag.chat_request_validation import QuestionValidationError, validate_qu
 from app.rag.embedder import Embedder, get_embedder
 
 if TYPE_CHECKING:
-    from app.rag.chat_pipeline import Contextualizer
+    from app.rag.chat_pipeline import Contextualizer, HistoryReader
 
 __all__ = [
     "AskContext",
@@ -73,6 +74,7 @@ __all__ = [
     "owner_has_conversation",
     "ready_settings",
     "request_contextualizer",
+    "request_history",
     "request_idempotency_key",
 ]
 
@@ -241,3 +243,35 @@ def request_contextualizer(
     from app.rag.chat_contextualization_step import ContextualizationStep
 
     return ContextualizationStep(provider, settings)
+
+
+def request_history(
+    ctx: AskContext = Depends(owned_ask),  # noqa: B008
+    settings: ChatSettings = Depends(ready_settings),  # noqa: B008
+) -> HistoryReader | None:
+    """Step 7: the history reader, or None while disabled or for a new conversation.
+
+    The reader loads through ``load_recent_turns``, which selects only the conversation of the
+    owner the pipeline passes, in its own transaction. A failure to read or format gives "".
+    The history modules are imported only when enabled.
+    """
+    conversation_id = ctx.conversation_id
+    if settings.history_enabled is not True or conversation_id is None:
+        return None
+    from app.rag.chat_history import HISTORY_TOKEN_BUDGET, load_recent_turns
+    from app.rag.chat_history_prompt import read_and_format_history
+
+    def read_history(db: Session, *, owner_id: int, token_budget: int) -> str:
+        def read_turns():
+            with db.begin():
+                return load_recent_turns(
+                    db, owner_id=owner_id, conversation_id=conversation_id
+                )
+
+        return read_and_format_history(
+            read_turns,
+            conversation_id=conversation_id,
+            token_budget=min(token_budget, HISTORY_TOKEN_BUDGET),
+        ).text
+
+    return read_history
