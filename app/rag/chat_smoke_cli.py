@@ -780,7 +780,15 @@ def run_preflight_stage(
     # 2. chat settings + tracing guard (the guard runs inside get_ready_chat_settings)
     try:
         pre.settings = deps.settings_loader()
-        settings_checks = [Check("chat_settings_and_tracing_guard", True)]
+        # CP3.1: the scenarios here expect no_context, so general answers must be off.
+        if getattr(pre.settings, "general_answers_enabled", False) is not False:
+            settings_checks = [
+                Check(
+                    "chat_settings_and_tracing_guard", False, "general_answers_enabled"
+                )
+            ]
+        else:
+            settings_checks = [Check("chat_settings_and_tracing_guard", True)]
     except Exception as exc:  # noqa: BLE001 - class name only: messages may name variables
         settings_checks = [
             Check("chat_settings_and_tracing_guard", False, type(exc).__name__)

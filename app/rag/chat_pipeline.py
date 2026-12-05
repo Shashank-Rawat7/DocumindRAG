@@ -44,6 +44,13 @@ activation lock in ``chat_config`` keeps off. Then ``prepare`` uses prompt V3, a
 parses the envelope (failing the request when there is no sound one), resolves citations on the
 parsed body, attributes the answer and stores the attribution with the message. A replay returns what was stored and parses nothing.
 
+General answers (CP3.1) are used only when ``settings.general_answers_enabled`` is on, which its
+own activation lock in ``chat_config`` keeps off, AND retrieval returned no chunk at all, AND the
+owner has no document in any state (CP3.2). Then ``prepare`` builds the prompt without document
+text, and publishing stores the answer with the server-assigned source ``general``. With any
+chunk retrieved nothing changes: relevance is not judged here. With no chunk, an owner who has a
+document that cannot be searched, or the setting off, still fails as ``no_context``.
+
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
 
 Contextualization (R5.3.4 Stage C) is optional and off unless a caller passes ``contextualizer``.
@@ -61,15 +68,18 @@ from enum import Enum
 from typing import Any, Final, Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
 from app.core.chat_config import LEASE_SECONDS, TOP_K, ChatSettings
 from app.core.timing import chat_request_context, timed
 from app.models.chat_request_attempt import ChatRequestAttempt
+from app.models.document import Document
 from app.rag import chat_error_codes as codes
 from app.rag.chat_answer_tags import (
     ENVELOPE_FAILURES,
+    AnswerSource,
+    Attribution,
     attribute_answer,
     parse_tagged_answer,
 )
@@ -90,6 +100,7 @@ from app.rag.chat_prompt import (
     BuiltPrompt,
     NoUsableContextError,
     PromptBuildError,
+    build_general_prompt,
     build_prompt,
 )
 from app.rag.chat_provider import (
@@ -136,6 +147,8 @@ logger = logging.getLogger("documind")
 
 _INT32_MAX: Final = 2_147_483_647
 _TAGGED_PROMPT_VERSION: Final = "v3"  # the prompt that asks for the answer envelope
+# Stored as answer_format when the server alone assigned the source (CP3.1): no model tag exists.
+_SERVER_ANSWER_FORMAT: Final = "server-v1"
 
 # The decision contract's vocabulary: the ``value`` of each enum member a decision carries.
 _USE_ORIGINAL: Final = "use_original"
@@ -386,6 +399,7 @@ class _State(TypedDict, total=False):
     result: PipelineResult
     query: str  # what retrieval and the prompt use; the stored question is unchanged
     prompt: BuiltPrompt
+    general: bool  # the prompt carries no document text (CP3.1)
     attempt_id: int
     provider_result: ProviderResult
     retried: bool
@@ -434,6 +448,15 @@ def _recovery_to_result(recovered: RecoveryResult) -> PipelineResult | None:
     if outcome is RecoveryOutcome.IN_PROGRESS_ELSEWHERE:
         return PipelineResult(PipelineOutcome.IN_PROGRESS_ELSEWHERE)
     return PipelineResult(PipelineOutcome.INCONSISTENT)
+
+
+def _owner_has_documents(db: Session, owner_id: int) -> bool:
+    """Whether the owner has at least one document, in any state (CP3.2).
+
+    One EXISTS query filtered on the owner only: no status is looked at and no document
+    column is returned. It runs in the caller's transaction.
+    """
+    return bool(db.scalar(select(exists().where(Document.owner_id == owner_id))))
 
 
 def _stored_replay(db: Session, owner_id: int, request_id: int) -> PipelineResult:
@@ -600,6 +623,12 @@ def run_chat_pipeline(
     ``invalid_response`` if it is nothing but invalid markers outside code and whitespace,
     or is not storable.
 
+    With ``settings.general_answers_enabled``, a question for which retrieval returns no chunk,
+    from an owner who has no document at all, is answered from the model's general knowledge
+    instead of failing as ``no_context``. Quota,
+    settlement, retry and publication rules are the same; the answer has no citations and is
+    stored with the source ``general``.
+
     With ``settings.answer_tags_enabled``, a reply without a sound, non-empty envelope
     (``ENVELOPE_FAILURES``) fails as ``invalid_response``: nothing of it is published, usage is
     charged as for any other unusable reply, and a replay returns the same failure. Otherwise
@@ -713,8 +742,19 @@ def run_chat_pipeline(
                         top_k=TOP_K,
                     )
                     counts["chunk_count"] = len(chunks)
+                    # General only for an owner with no document at all: one that cannot be
+                    # searched yet (or any more) still means no_context. Chunks that are
+                    # retrieved but do not fit or are irrelevant take the document path.
+                    # Asked only when the answer matters: setting on and nothing retrieved.
+                    general = (
+                        settings.general_answers_enabled
+                        and not chunks
+                        and not _owner_has_documents(db, owner_id)
+                    )
             with timed("chat.prompt_build") as counts:
-                if settings.answer_tags_enabled:
+                if general:
+                    prompt = build_general_prompt(query)
+                elif settings.answer_tags_enabled:
                     prompt = build_prompt(
                         query, chunks, prompt_version=_TAGGED_PROMPT_VERSION
                     )
@@ -763,7 +803,7 @@ def run_chat_pipeline(
                     FailureKind.UNEXPECTED,
                 )
             )
-        return {"route": "start", "prompt": prompt}
+        return {"route": "start", "prompt": prompt, "general": general}
 
     def start(state: _State) -> dict[str, Any]:
         prompt = state["prompt"]
@@ -926,6 +966,11 @@ def run_chat_pipeline(
                     )
                 else:
                     resolved = resolve_citations(result.content, prompt.sources)
+                    if state.get("general"):
+                        # The server knows no document text was sent; the model is not asked.
+                        attribution = Attribution(
+                            AnswerSource.GENERAL, answer_format=_SERVER_ANSWER_FORMAT
+                        )
         except Exception as exc:  # noqa: BLE001 - settle, never leak
             logger.error(
                 "chat pipeline request_id=%s citations %s",

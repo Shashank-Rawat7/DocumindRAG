@@ -13,10 +13,15 @@ class Message(Base):
     timestamps. Ownership is NOT stored here: always join to conversations and
     filter owner_id. Citations live in message_citations (C9.4b), written with the message.
 
-    answer_source, answer_format and attribution_issue (CP5) describe how an assistant answer
-    was attributed. All three are NULL for user messages and for answers without tags; nothing
-    writes them yet. A source is the model's claim as checked by the server, never evidence
-    that the documents support the answer.
+    answer_source, answer_format and attribution_issue describe how an assistant answer was
+    attributed. All three are NULL for user messages and for answers that are not attributed.
+    There are two writers, both off while their activation locks in chat_config are False:
+    - answer tags (CP5): format "tags-v1"; the source is the model's claim as checked by the
+      server, or "unlabelled" with an attribution_issue;
+    - general answers (CP3.1): format "server-v1"; the server alone assigns "general" because
+      no document text was sent to the model.
+    So a non-NULL answer_format does not mean the answer was tagged. No source is evidence that
+    the documents support the answer.
     """
 
     __tablename__ = "messages"

@@ -50,8 +50,9 @@ class AnswerAttributionResponse(BaseModel):
             "reply passed the format and citation-marker checks. `unknown`: the model "
             "reported that the documents could not answer, and the reply passed those "
             "checks. `unlabelled`: assigned by the server, not the model, when attribution "
-            "could not be established (see `issue`). `general`: allowed in storage; this "
-            "version does not produce it."
+            "could not be established (see `issue`). `general`: assigned by the server "
+            "when no document text was sent to the model; produced only when general "
+            "answers are enabled."
         )
     )
     issue: str | None = Field(
@@ -75,8 +76,11 @@ class MessageResponse(BaseModel):
     citations: list[CitationResponse]
     attribution: AnswerAttributionResponse | None = Field(
         description=(
-            "Null when no attribution was recorded: user messages, answers generated "
-            "without answer tags, and older answers. Not evidence of grounding."
+            "Null when no attribution was recorded: user messages, ordinary document "
+            "answers generated without answer tags, and older answers. A general answer "
+            "(no document text was sent to the model) is not tagged but is attributed by "
+            "the server, with source `general`; such answers are produced only when "
+            "general answers are enabled. Not evidence of grounding."
         )
     )
 
