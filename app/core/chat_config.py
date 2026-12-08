@@ -57,16 +57,16 @@ CONTEXTUALIZATION_ACTIVATION_APPROVED: Final = False
 ANSWER_TAGS_ACTIVATION_APPROVED: Final = False
 
 # Activation lock (CP3.1): general-knowledge answers, used only when there is no searchable
-# chunk, stay off until separately approved. While this is False,
-# CHAT_GENERAL_ANSWERS_ENABLED=true is a configuration error: chat is refused. Changing it is a
-# reviewed code change, never configuration.
-GENERAL_ANSWERS_ACTIVATION_APPROVED: Final = False
+# chunk and the owner has no document. Approved for activation (CP1). They are still off unless
+# CHAT_GENERAL_ANSWERS_ENABLED=true. Changing this is a reviewed code change, never
+# configuration.
+GENERAL_ANSWERS_ACTIVATION_APPROVED: Final = True
 
-# Activation lock (CP4): earlier turns of the conversation in the answer prompt stay off until
-# verified on a database, evaluated and separately approved. While this is False,
-# CHAT_HISTORY_ENABLED=true is a configuration error: chat is refused. Changing it is a reviewed
-# code change, never configuration.
-HISTORY_ACTIVATION_APPROVED: Final = False
+# Activation lock (CP4): earlier turns of the conversation in the answer prompt. Approved for
+# activation (CP1); answer quality with history has not been evaluated with a real model. It is
+# still off unless CHAT_HISTORY_ENABLED=true. Changing this is a reviewed code change, never
+# configuration.
+HISTORY_ACTIVATION_APPROVED: Final = True
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 

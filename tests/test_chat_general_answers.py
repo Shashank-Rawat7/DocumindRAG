@@ -93,8 +93,8 @@ def approve(monkeypatch):
 # ---------- configuration ----------
 
 
-def test_the_activation_locks_are_all_false():
-    assert chat_config.GENERAL_ANSWERS_ACTIVATION_APPROVED is False
+def test_only_the_general_answers_lock_is_open_here():
+    assert chat_config.GENERAL_ANSWERS_ACTIVATION_APPROVED is True
     assert chat_config.ANSWER_TAGS_ACTIVATION_APPROVED is False
     assert chat_config.CONTEXTUALIZATION_ACTIVATION_APPROVED is False
 
@@ -110,7 +110,8 @@ def test_only_exact_true_or_false(value):
         load_chat_settings(env(**{ENV_GENERAL_ANSWERS_ENABLED: value}))
 
 
-def test_true_is_refused_while_locked():
+def test_true_is_refused_while_locked(monkeypatch):
+    monkeypatch.setattr(chat_config, "GENERAL_ANSWERS_ACTIVATION_APPROVED", False)
     with pytest.raises(ChatConfigError, match="not approved"):
         load_chat_settings(env(**{ENV_GENERAL_ANSWERS_ENABLED: "true"}))
     with pytest.raises(ChatConfigError, match="not approved"):
@@ -162,8 +163,7 @@ def test_the_central_settings_supply_the_flag(monkeypatch):
         chat_history_enabled=None,
     )
     monkeypatch.setattr(config, "load_settings", lambda: central)
-    with pytest.raises(ChatConfigError, match=ENV_GENERAL_ANSWERS_ENABLED):
-        load_chat_settings()
+    assert load_chat_settings().general_answers_enabled is True
     central.chat_general_answers_enabled = None
     assert load_chat_settings().general_answers_enabled is False
 

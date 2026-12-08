@@ -175,8 +175,8 @@ def assert_answered_without_history(services, result, provider):
 # ---------- configuration ----------
 
 
-def test_the_activation_lock_is_closed_and_history_is_off_by_default():
-    assert chat_config.HISTORY_ACTIVATION_APPROVED is False
+def test_the_activation_lock_is_open_and_history_is_still_off_by_default():
+    assert chat_config.HISTORY_ACTIVATION_APPROVED is True
     assert load_chat_settings(env()).history_enabled is False
     assert (
         load_chat_settings(env(**{ENV_HISTORY_ENABLED: "false"})).history_enabled
@@ -184,7 +184,8 @@ def test_the_activation_lock_is_closed_and_history_is_off_by_default():
     )
 
 
-def test_true_is_refused_while_locked():
+def test_true_is_refused_while_locked(monkeypatch):
+    monkeypatch.setattr(chat_config, "HISTORY_ACTIVATION_APPROVED", False)
     with pytest.raises(ChatConfigError, match="not approved"):
         load_chat_settings(env(**{ENV_HISTORY_ENABLED: "true"}))
     with pytest.raises(ChatConfigError, match="not approved"):
@@ -232,8 +233,9 @@ def test_the_central_settings_supply_the_flag(monkeypatch):
         chat_history_enabled="true",
     )
     monkeypatch.setattr(config, "load_settings", lambda: central)
-    with pytest.raises(ChatConfigError, match=ENV_HISTORY_ENABLED):
-        load_chat_settings()
+    assert load_chat_settings().history_enabled is True
+    central.chat_history_enabled = None
+    assert load_chat_settings().history_enabled is False
 
 
 # ---------- dependency and route ----------
