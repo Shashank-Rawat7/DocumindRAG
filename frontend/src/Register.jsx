@@ -1,13 +1,12 @@
 import { useRef, useState } from 'react'
 import { register } from './api'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 
 function Register() {
-
+  const navigate = useNavigate()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
-  const [success, setSuccess] = useState('')
   const [loading, setLoading] = useState(false)
 
   // Set synchronously before the request starts. The disabled button only takes effect after
@@ -24,15 +23,14 @@ function Register() {
     submittingRef.current = true
 
     setError('')
-    setSuccess('')
     setLoading(true)
 
     try {
       await register(email, password)
 
-      setSuccess('Account created successfully!')
-      setEmail('')
-      setPassword('')
+      // No session is created: the new user logs in on the next page. "replace" keeps Back from
+      // returning to the filled form.
+      navigate('/login', { replace: true, state: { registered: true } })
     }
     catch (err) {
       setError(err.message)
@@ -44,15 +42,13 @@ function Register() {
 }
 
   return (
-    <div>
+    <div className="page auth-page">
       <h1>Create your DocuMind account</h1>
 
       {error && <p role="alert">{error}</p>}
 
-      {success && <p role="status">{success}</p>}
-
-      <form onSubmit={handleSubmit} aria-busy={loading}>
-        <div>
+      <form className="card" onSubmit={handleSubmit} aria-busy={loading}>
+        <div className="field">
           <label htmlFor="email">Email</label>
           <input
             id="email"
@@ -64,7 +60,7 @@ function Register() {
           />
         </div>
 
-        <div>
+        <div className="field">
           <label htmlFor="password">Password</label>
           <input
             id="password"

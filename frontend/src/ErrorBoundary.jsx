@@ -34,7 +34,7 @@ class ErrorBoundary extends Component {
     }
 
     return (
-      <div role="alert">
+      <div className="state-page state-page--standalone" role="alert">
         <h1>Something went wrong</h1>
         <p>The page could not be displayed. Reloading it may fix the problem.</p>
         <button type="button" onClick={this.handleReload}>

@@ -665,15 +665,16 @@ function Documents() {
   }
 
   return (
-  <div>
+  <div className="page">
     <h1>My Documents</h1>
 
     {statusNote && <p role="status">{statusNote}</p>}
 
+    <div className="upload card">
     <h2>Upload Document</h2>
 
     <form onSubmit={handleUploadDocument}>
-        <div>
+        <div className="field">
             <label htmlFor="upload-file">File</label>
 
             <input
@@ -689,7 +690,7 @@ function Documents() {
             />
         </div>
 
-        <div>
+        <div className="field">
             <label htmlFor="upload-description">Description</label>
 
             <input
@@ -706,6 +707,7 @@ function Documents() {
                 {uploading ? 'Uploading...' : 'Upload Document'}
         </button>
     </form>
+    </div>
 
     {uploadError && <p role="alert">{uploadError}</p>}
 
@@ -713,7 +715,7 @@ function Documents() {
     {success && <p role="status">{success}</p>}
     {notice && <p role="status">{notice}</p>}
     {listError && (
-      <div>
+      <div className="stack">
         <p role="alert">{listError}</p>
         <button type="button" onClick={handleReload}>
           Reload
@@ -724,17 +726,17 @@ function Documents() {
     {downloadError && <p role="alert">{downloadError}</p>}
 
     {!loading && !listError && (
-      <div>
+      <div className="stack">
         {listCapped && <p>{LIST_CAP_NOTE}</p>}
         {listLoaded && !listCapped && documents.length === 0 && (
           <p role="status">{EMPTY_LIST_MESSAGE}</p>
         )}
 
         {documents.map((document) => (
-          <div key={document.id}>
+          <div key={document.id} className="document-card card">
 
             <h2>{document.filename}</h2>
-            <p>{document.description}</p>
+            <p className="document-description">{document.description}</p>
 
             <ProcessingStatus
               status={document.processing_status}
@@ -743,7 +745,7 @@ function Documents() {
 
             {/* The backend's readiness summary. Shown for true only: false is explained by the
                 detailed index status below, and nothing here depends on it. */}
-            {isIndexReady(document) && <p>Index ready</p>}
+            {isIndexReady(document) && <p className="badge">Index ready</p>}
 
             {document.processing_status === 'completed' && (
               <IndexingStatus
@@ -770,6 +772,7 @@ function Documents() {
               />
             )}
 
+            <div className="actions document-actions">
             <button onClick={() => handleEdit(document)}>
                 Edit
             </button>
@@ -784,18 +787,20 @@ function Documents() {
             </button>
 
             <button
+                className="button-danger"
                 onClick={() => handleDeleteDocument(document)}
                 disabled={deletingId !== null}
                 >
                 {deletingId === document.id ? 'Deleting...' : 'Delete'}
             </button>
+            </div>
 
             {editingDocument?.id === document.id && (
-                <div>
+                <div className="edit-document">
                     <h3>Edit Document</h3>
 
                     <form onSubmit={handleUpdateDocument}>
-                    <div>
+                    <div className="field">
                         <label htmlFor="edit-filename">Filename</label>
 
                         <input
@@ -806,7 +811,7 @@ function Documents() {
                         />
                     </div>
 
-                    <div>
+                    <div className="field">
                         <label htmlFor="edit-description">Description</label>
 
                         <input
@@ -819,6 +824,7 @@ function Documents() {
 
                     {/* No save of a document being deleted: it would be the newest action and
                         could report success for a document that is going away. */}
+                    <div className="actions">
                     <button type="submit" disabled={updating || deletingId === document.id}>
                         {updating ? 'Saving...' : 'Save'}
                     </button>
@@ -829,6 +835,7 @@ function Documents() {
                     >
                         Cancel
                     </button>
+                    </div>
                     </form>
                 </div>
                 )}

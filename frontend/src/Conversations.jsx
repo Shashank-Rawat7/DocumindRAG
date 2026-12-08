@@ -203,11 +203,13 @@ function Conversations() {
   }
 
   return (
-    <div>
+    <div className="page">
       <h1>My Conversations</h1>
 
       <p>
-        <Link to="/conversations/new">New conversation</Link>
+        <Link to="/conversations/new" className="link-button">
+          New conversation
+        </Link>
       </p>
 
       {/* Outside the blocks below, so that they stay while the list is read again. */}
@@ -217,7 +219,7 @@ function Conversations() {
       {state.status === 'loading' && <p>Loading conversations...</p>}
 
       {state.status === 'error' && (
-        <div>
+        <div className="stack">
           <p>{state.error}</p>
           <button type="button" onClick={handleReload}>
             Reload
@@ -226,11 +228,11 @@ function Conversations() {
       )}
 
       {state.status === 'ready' && (
-        <div>
+        <div className="stack">
           {state.items.length === 0 ? (
             <p>No conversations yet.</p>
           ) : (
-            <ul>
+            <ul className="conversation-list">
               {state.items.map((conversation) => (
                 <li key={conversation.id}>
                   {/* The title is not shown: the backend has none yet, so every conversation is
@@ -241,6 +243,7 @@ function Conversations() {
                   <small>Updated {formatTimestamp(conversation.updated_at)}</small>{' '}
                   <button
                     type="button"
+                    className="button-danger"
                     aria-label={`${
                       deletingId === conversation.id ? 'Deleting' : 'Delete'
                     } conversation #${conversation.id}`}

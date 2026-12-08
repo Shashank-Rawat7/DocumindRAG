@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useNavigationType } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -36,6 +36,28 @@ describe('Login page', () => {
   beforeEach(() => {
     // Each test starts from a mock with no implementation and no recorded calls.
     vi.mocked(login).mockReset()
+  })
+
+  it('says the account was created when the registration page sent the user here', () => {
+    renderLogin({ pathname: '/login', state: { registered: true } })
+
+    expect(screen.getByRole('status')).toHaveTextContent('Account created. Please log in.')
+    expect(login).not.toHaveBeenCalled()
+  })
+
+  it('shows no such notice otherwise, and drops it when a login fails', async () => {
+    renderLogin()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    cleanup()
+
+    login.mockRejectedValue(new ApiError('Incorrect email or password', 401, { kind: 'unauthorized' }))
+    const user = userEvent.setup()
+    renderLogin({ pathname: '/login', state: { registered: true } })
+
+    await fillAndSubmit(user)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Incorrect email or password')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   it('shows the form, and a successful login goes to the documents page', async () => {

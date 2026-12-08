@@ -1,13 +1,15 @@
 import { useState } from 'react'
 import { login } from './api'
 import { Link } from 'react-router-dom'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { isAbortError } from './apiErrors'
 import { safeNextPath } from './session'
 
 function Login() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
+  // Set by the registration page when it sends a new user here.
+  const registered = useLocation().state?.registered === true
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -53,15 +55,19 @@ function Login() {
   }
        
   return (
-    <div>
+    <div className="page auth-page">
       <h1>Login to DocuMind</h1>
 
       {error && <p role="alert">{error}</p>}
 
       {success && <p role="status">{success}</p>}
 
-      <form onSubmit={handleSubmit}>
-        <div>
+      {registered && !error && !success && (
+        <p role="status">Account created. Please log in.</p>
+      )}
+
+      <form className="card" onSubmit={handleSubmit}>
+        <div className="field">
           <label htmlFor="email">Email</label>
 
           <input
@@ -74,7 +80,7 @@ function Login() {
           />
         </div>
 
-        <div>
+        <div className="field">
           <label htmlFor="password">Password</label>
 
           <input

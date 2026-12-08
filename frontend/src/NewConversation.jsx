@@ -25,20 +25,22 @@ function NewConversation() {
   }
 
   return (
-    <div>
-      <p>
+    <div className="page chat">
+      <p className="back-link">
         <Link to="/conversations">Back to conversations</Link>
       </p>
 
       <h1>New conversation</h1>
 
-      <AskForm
-        conversationId={null}
-        onAnswered={handleAnswered}
-        onRetainedAnswer={(response) => setAnsweredId(response.conversation_id)}
-        // A new question: the link to an earlier answer goes.
-        onPendingChange={(question) => question !== null && setAnsweredId(null)}
-      />
+      <div className="composer composer--start">
+        <AskForm
+          conversationId={null}
+          onAnswered={handleAnswered}
+          onRetainedAnswer={(response) => setAnsweredId(response.conversation_id)}
+          // A new question: the link to an earlier answer goes.
+          onPendingChange={(question) => question !== null && setAnsweredId(null)}
+        />
+      </div>
 
       {answeredId !== null && (
         <p>

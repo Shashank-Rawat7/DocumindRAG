@@ -1,11 +1,13 @@
 import { isValidElement, useMemo } from 'react'
 
+import AnswerMarkdown from './AnswerMarkdown'
+import { withPlaceholders } from './citationMarkdown'
 import { splitAnswerText } from './citationText'
 
-// How a message's text is shown. The text stays one pre-wrapped paragraph (React escapes it, so
-// HTML in a message is shown as typed). In an assistant answer, each "[n]" that belongs to one of
-// the message's citations is shown in bold, so it can be told from ordinary text. A "[n]" with no
-// citation, or inside code, is ordinary text.
+// How a message's text is shown. An assistant answer is rendered as Markdown (see AnswerMarkdown;
+// HTML in it is shown as typed). Each "[n]" that belongs to one of the message's citations is shown
+// in bold, so it can be told from ordinary text. A "[n]" with no citation, or inside code, is
+// ordinary text.
 //
 // Below an assistant answer that has citations, a Sources list names each one by the marker the
 // reader sees in the text. A citation whose marker is not in the text (outside code) is listed too,
@@ -13,7 +15,8 @@ import { splitAnswerText } from './citationText'
 // list shows only the marker and, when the message has a valid page range, the pages: no document
 // id, chunk, hash or code, and no file name (that needs the source request).
 //
-// Only assistant messages carry citations. A user message is plain text whatever it contains.
+// Only assistant messages carry citations. A user message is one pre-wrapped paragraph of plain
+// text whatever it contains.
 //
 // INTERACTION. The citations can be opened when the page gives this component what it needs:
 //
@@ -44,17 +47,11 @@ import { splitAnswerText } from './citationText'
 // null, undefined, false, a string, a number, an array or any other value is not rendered, no wrapper
 // is added, and no button says "expanded" or points anywhere.
 
-// A button that looks like the text around it.
+// A button set in the line of text: it takes the text's font. The rest of its look is in
+// pages.css (.citation-marker).
 const MARKER_BUTTON_STYLE = {
   font: 'inherit',
   fontWeight: 'bold',
-  padding: 0,
-  margin: 0,
-  border: 'none',
-  background: 'none',
-  color: 'inherit',
-  textDecoration: 'underline',
-  cursor: 'pointer',
 }
 
 const isPositiveInteger = (value) => Number.isInteger(value) && value > 0
@@ -68,9 +65,17 @@ function AnswerText({ message, onOpenCitation, selectedOrdinal = null, renderSou
     () => (isAssistant ? splitAnswerText(content, citations) : null),
     [isAssistant, content, citations],
   )
+  const markdown = useMemo(
+    () => (parts === null ? null : withPlaceholders(parts.segments)),
+    [parts],
+  )
 
   if (parts === null) {
-    return <p style={{ whiteSpace: 'pre-wrap' }}>{content}</p>
+    return (
+      <p className="message-text" style={{ whiteSpace: 'pre-wrap' }}>
+        {content}
+      </p>
+    )
   }
 
   const messageId = message.id
@@ -100,46 +105,48 @@ function AnswerText({ message, onOpenCitation, selectedOrdinal = null, renderSou
     onOpenCitation({ messageId, ordinal, marker }, event.currentTarget)
   }
 
+  const renderMarker = (index) => {
+    const segment = markdown.markers[index]
+
+    if (!interactive) {
+      return (
+        <span
+          className="citation-marker"
+          style={{ fontWeight: 'bold' }}
+          data-citation-marker={segment.marker}
+          data-citation-ordinal={segment.ordinal}
+        >
+          {segment.text}
+        </span>
+      )
+    }
+
+    return (
+      <button
+        type="button"
+        className="citation-marker"
+        style={MARKER_BUTTON_STYLE}
+        data-citation-marker={segment.marker}
+        data-citation-ordinal={segment.ordinal}
+        aria-label={`Show source [${segment.marker}]`}
+        onClick={open(segment.ordinal, segment.marker)}
+        {...stateOf(segment.ordinal)}
+      >
+        {segment.text}
+      </button>
+    )
+  }
+
   return (
     <>
-      <p style={{ whiteSpace: 'pre-wrap' }}>
-        {parts.segments.map((segment, index) => {
-          if (segment.type !== 'marker') {
-            return segment.text
-          }
-
-          if (!interactive) {
-            return (
-              <span
-                key={index}
-                style={{ fontWeight: 'bold' }}
-                data-citation-marker={segment.marker}
-                data-citation-ordinal={segment.ordinal}
-              >
-                {segment.text}
-              </span>
-            )
-          }
-
-          return (
-            <button
-              key={index}
-              type="button"
-              style={MARKER_BUTTON_STYLE}
-              data-citation-marker={segment.marker}
-              data-citation-ordinal={segment.ordinal}
-              aria-label={`Show source [${segment.marker}]`}
-              onClick={open(segment.ordinal, segment.marker)}
-              {...stateOf(segment.ordinal)}
-            >
-              {segment.text}
-            </button>
-          )
-        })}
-      </p>
+      <AnswerMarkdown
+        source={markdown.source}
+        markers={markdown.markers}
+        renderMarker={renderMarker}
+      />
 
       {parts.sources.length > 0 && (
-        <div>
+        <div className="sources">
           <p id={`sources-${message.id}`}>
             <strong>Sources</strong>
           </p>

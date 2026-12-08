@@ -186,7 +186,37 @@ describe('the conversation detail page', () => {
 
     const paragraph = await screen.findByText(/See \[1\] and \[2\]\./)
     expect(paragraph.textContent).toBe('See [1] and [2].\nSecond line.')
-    expect(paragraph).toHaveStyle({ whiteSpace: 'pre-wrap' })
+  })
+
+  it('labels an answer from general knowledge, and only that answer', async () => {
+    serve(12, [
+      message(1),
+      message(2, { attribution: { source: 'general', issue: null } }),
+      message(3),
+      message(4, { attribution: null }),
+    ])
+
+    renderAt('/conversations/12')
+    await screen.findByText('message 4')
+
+    const labels = screen.getAllByText('General Knowledge')
+    expect(labels).toHaveLength(1)
+    expect(labels[0].closest('.message')).toHaveTextContent('message 2')
+  })
+
+  it.each([
+    ['a user message', message(1, { attribution: { source: 'general', issue: null } })],
+    ['an answer with no attribution field', message(2)],
+    ['an answer from the documents', message(2, { attribution: { source: 'documents', issue: null } })],
+    ['an unknown answer', message(2, { attribution: { source: 'unknown', issue: null } })],
+    ['an unlabelled answer', message(2, { attribution: { source: 'unlabelled', issue: 'invalid_citation' } })],
+  ])('does not label %s as general knowledge', async (_, stored) => {
+    serve(12, [stored])
+
+    renderAt('/conversations/12')
+    await screen.findByText(stored.content)
+
+    expect(screen.queryByText('General Knowledge')).not.toBeInTheDocument()
   })
 
   it('marks the citation markers in an answer and lists its sources, as collapsed buttons, with no request', async () => {
@@ -646,6 +676,24 @@ describe('asking a question on the detail page', () => {
     expect(roles()).toEqual(['You', 'Assistant', 'You', 'Assistant'])
     expect(listMessages).toHaveBeenCalledTimes(1)
     expect(box()).toHaveValue('')
+  })
+
+  it('labels a newly appended general answer without reloading', async () => {
+    serve(12, [])
+    vi.mocked(askQuestion).mockResolvedValueOnce({
+      ...answered(1, 'question 1', 'answer 2'),
+      assistant_message: message(2, {
+        content: 'answer 2',
+        attribution: { source: 'general', issue: null },
+      }),
+    })
+    renderAt('/conversations/12')
+    await settle()
+
+    await askQuestionOnPage('question 1')
+
+    expect(screen.getByText('General Knowledge')).toBeInTheDocument()
+    expect(listMessages).toHaveBeenCalledTimes(1)
   })
 
   it('shows an appended answer with its markers marked and its sources listed, HTML as typed', async () => {

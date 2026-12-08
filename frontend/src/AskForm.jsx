@@ -406,7 +406,7 @@ function AskForm({
   const newAttemptNoteId = `${inputId}-new-attempt`
 
   return (
-    <form onSubmit={handleSubmit} aria-busy={pending}>
+    <form className="ask-form" onSubmit={handleSubmit} aria-busy={pending}>
       <label htmlFor={inputId}>Your question</label>
       <textarea
         id={inputId}
@@ -434,7 +434,7 @@ function AskForm({
       </button>
 
       {showNewAttempt && (
-        <div>
+        <div className="new-attempt">
           <p id={newAttemptNoteId}>{newAttemptWarning(conversationId)}</p>
           <button type="button" aria-describedby={newAttemptNoteId} onClick={() => submit(true)}>
             {NEW_ATTEMPT_LABEL}

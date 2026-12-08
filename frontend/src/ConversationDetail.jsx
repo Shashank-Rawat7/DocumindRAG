@@ -33,7 +33,7 @@ import { useCitationSource } from './useCitationSource'
 // page must not tell them apart either.
 function ConversationNotFound() {
   return (
-    <div>
+    <div className="page state-page">
       <h1>Conversation not found</h1>
       <p>
         <Link to="/conversations">Back to conversations</Link>
@@ -512,15 +512,15 @@ function ConversationView({ conversationId }) {
   const showPending = pending !== null && state.status === 'ready' && !isStored(state.items, pending)
 
   return (
-    <div>
-      <p>
+    <div className="page chat">
+      <p className="back-link">
         <Link to="/conversations">Back to conversations</Link>
       </p>
 
       {state.status === 'loading' && <p>Loading conversation...</p>}
 
       {state.status === 'error' && (
-        <div>
+        <div className="stack">
           <p>{state.error}</p>
           <button type="button" onClick={handleReload}>
             Reload
@@ -529,30 +529,44 @@ function ConversationView({ conversationId }) {
       )}
 
       {state.status === 'ready' && (
-        <div>
-          <h1>Conversation #{conversationId}</h1>
-          <p>
-            Started {formatTimestamp(state.meta?.created_at)}, updated{' '}
-            {formatTimestamp(state.meta?.updated_at)}
-          </p>
+        <div className="messages">
+          <div className="chat-header">
+            <h1>Conversation #{conversationId}</h1>
+            <p>
+              Started {formatTimestamp(state.meta?.created_at)}, updated{' '}
+              {formatTimestamp(state.meta?.updated_at)}
+            </p>
 
-          <button
-            type="button"
-            aria-label={`${deleting ? 'Deleting' : 'Delete'} conversation #${conversationId}`}
-            onClick={handleDelete}
-            disabled={deleting || awaitingAnswer}
-          >
-            {deleting ? 'Deleting...' : 'Delete conversation'}
-          </button>
-          {deleteError && <p role="alert">{deleteError}</p>}
+            <button
+              type="button"
+              className="button-danger"
+              aria-label={`${deleting ? 'Deleting' : 'Delete'} conversation #${conversationId}`}
+              onClick={handleDelete}
+              disabled={deleting || awaitingAnswer}
+            >
+              {deleting ? 'Deleting...' : 'Delete conversation'}
+            </button>
+            {deleteError && <p role="alert">{deleteError}</p>}
+          </div>
 
           {state.items.length === 0 && !showPending && <p>No messages yet.</p>}
 
           {state.items.map((message) => (
-            <div key={message.id}>
-              <p>
+            <div
+              key={message.id}
+              className={`message message--${message.role === 'user' ? 'user' : 'assistant'}`}
+            >
+              <p className="message-meta">
                 <strong>{roleLabel(message.role)}</strong>{' '}
                 <small>{formatTimestamp(message.created_at)}</small>
+                {/* The server records "general" when no document text was sent to the model.
+                    The label comes from that record only, never from the answer's text. */}
+                {message.role === 'assistant' && message.attribution?.source === 'general' && (
+                  <>
+                    {' '}
+                    <span className="badge">General Knowledge</span>
+                  </>
+                )}
               </p>
 
               {/* Plain text (React escapes it, so HTML in a message is shown as typed). In an
@@ -589,8 +603,8 @@ function ConversationView({ conversationId }) {
           )}
 
           {showPending && (
-            <div data-pending-question="">
-              <p>
+            <div className="message message--user message--pending" data-pending-question="">
+              <p className="message-meta">
                 <strong>{roleLabel('user')}</strong> <small>Waiting for an answer</small>
               </p>
               <p style={{ whiteSpace: 'pre-wrap' }}>{pending.question}</p>
@@ -618,6 +632,7 @@ function ConversationView({ conversationId }) {
           failed load does not throw away what the user has typed or the key of a request that is
           still unresolved. */}
       <div
+        className="composer"
         hidden={state.status !== 'ready'}
         onSubmitCapture={blockWhileDeleting}
         onClickCapture={blockWhileDeleting}

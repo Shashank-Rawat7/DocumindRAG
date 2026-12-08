@@ -84,24 +84,19 @@ describe('Register page', () => {
     expect(password).toHaveAccessibleDescription('At least 8 characters.')
   })
 
-  it('creates the account: calls the API once, says so, clears the fields, and stays on the page', async () => {
+  it('creates the account once and sends the user to the login page', async () => {
     register.mockResolvedValue({ id: 1, email: 'new@example.com' })
     const user = userEvent.setup()
     renderRegister()
 
     await fillAndSubmit(user)
 
-    expect(await screen.findByText('Account created successfully!')).toBeInTheDocument()
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
     expect(register).toHaveBeenCalledTimes(1)
     expect(register).toHaveBeenCalledWith('new@example.com', 'pw-12345')
-    expect(screen.getByLabelText('Email')).toHaveValue('')
-    expect(screen.getByLabelText('Password')).toHaveValue('')
-    expect(screen.getByRole('button', { name: 'Register' })).toBeEnabled()
-
-    // No session is created and nobody is sent anywhere.
-    expect(screen.queryByText('LOGIN PAGE')).not.toBeInTheDocument()
+    // Not logged in for them.
     expect(screen.queryByText('DOCUMENTS PAGE')).not.toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Create your DocuMind account' })).toBeInTheDocument()
+    expect(localStorage.length + sessionStorage.length).toBe(0)
   })
 
   it.each([
@@ -151,9 +146,7 @@ describe('Register page', () => {
       request.resolve({ id: 1, email: 'new@example.com' })
     })
 
-    const button = await screen.findByRole('button', { name: 'Register' })
-    expect(button).toBeEnabled()
-    expect(button.closest('form')).toHaveAttribute('aria-busy', 'false')
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
   })
 
   it('leaves the loading state after a failure', async () => {
@@ -193,7 +186,7 @@ describe('Register page', () => {
     await act(async () => {
       request.resolve({ id: 1, email: 'new@example.com' })
     })
-    expect(await screen.findByText('Account created successfully!')).toBeInTheDocument()
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
     expect(register).toHaveBeenCalledTimes(1)
   })
 
@@ -208,7 +201,7 @@ describe('Register page', () => {
 
     await user.click(screen.getByRole('button', { name: 'Register' }))
 
-    expect(await screen.findByText('Account created successfully!')).toBeInTheDocument()
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
     expect(register).toHaveBeenCalledTimes(2)
   })
 
@@ -220,7 +213,7 @@ describe('Register page', () => {
     await user.type(screen.getByLabelText('Email'), 'new@example.com')
     await user.type(screen.getByLabelText('Password'), 'pw-12345{Enter}')
 
-    expect(await screen.findByText('Account created successfully!')).toBeInTheDocument()
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
     expect(register).toHaveBeenCalledTimes(1)
     expect(register).toHaveBeenCalledWith('new@example.com', 'pw-12345')
   })
@@ -255,42 +248,18 @@ describe('Register page', () => {
     await act(async () => {
       retry.resolve({ id: 1, email: 'new@example.com' })
     })
-    expect(await screen.findByRole('status')).toHaveTextContent('Account created successfully!')
+    expect(await screen.findByText('LOGIN PAGE')).toBeInTheDocument()
   })
 
-  it('never shows the error and the success message together', async () => {
-    register.mockResolvedValueOnce({ id: 1, email: 'new@example.com' })
+  it('announces an error with role "alert" and stays on the page', async () => {
     register.mockRejectedValueOnce(new ApiError('Email already registered', 400, { kind: 'unknown' }))
-    register.mockResolvedValueOnce({ id: 2, email: 'other@example.com' })
-    const user = userEvent.setup()
-    renderRegister()
-
-    // Success clears the fields, so the next submit needs them filled in again; a failure keeps
-    // them, so the submit after a failure only needs the button.
-    await fillAndSubmit(user)
-    expect(await screen.findByRole('status')).toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-
-    await fillAndSubmit(user)
-    expect(await screen.findByRole('alert')).toBeInTheDocument()
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Register' }))
-    expect(await screen.findByRole('status')).toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
-
-  it('announces errors with role "alert" and success with role "status"', async () => {
-    register.mockRejectedValueOnce(new ApiError('Email already registered', 400, { kind: 'unknown' }))
-    register.mockResolvedValueOnce({ id: 1, email: 'new@example.com' })
     const user = userEvent.setup()
     renderRegister()
 
     await fillAndSubmit(user)
+
     expect(await screen.findByRole('alert')).toHaveTextContent('Email already registered')
-
-    await user.click(screen.getByRole('button', { name: 'Register' }))
-    expect(await screen.findByRole('status')).toHaveTextContent('Account created successfully!')
+    expect(screen.queryByText('LOGIN PAGE')).not.toBeInTheDocument()
   })
 
   it('goes to the login page from the login link', async () => {

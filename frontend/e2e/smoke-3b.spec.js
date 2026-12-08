@@ -212,7 +212,8 @@ test.describe('F1.9.3b smoke: S1a, S1b, S1c, S2, S3, S6', () => {
     leftovers.a = 'possible'
     await page.getByRole('button', { name: 'Register', exact: true }).click()
 
-    await expect(page.getByText('Account created successfully!')).toBeVisible()
+    await expect(page.getByText('Account created. Please log in.')).toBeVisible()
+    await expect(page).toHaveURL(/\/login$/)
     leftovers.a = 'confirmed'
   })
 
@@ -331,12 +332,11 @@ test.describe('F1.9.3b smoke: S1a, S1b, S1c, S2, S3, S6', () => {
     await pace('register')
     leftovers.c = 'possible'
     await page.getByRole('button', { name: 'Register', exact: true }).click()
-    await expect(page.getByText('Account created successfully!')).toBeVisible()
+    await expect(page.getByText('Account created. Please log in.')).toBeVisible()
     leftovers.c = 'confirmed'
 
     // Log C in. The page's own first document list is waited for (registered before the click,
     // so it cannot be missed): it shows this token WORKED before C is deleted.
-    await page.getByRole('link', { name: 'Login', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Login to DocuMind' })).toBeVisible()
     await page.getByLabel('Email', { exact: true }).fill(config.emails.c)
     await fillSecret(page.getByLabel('Password', { exact: true }), config.password, 'password')

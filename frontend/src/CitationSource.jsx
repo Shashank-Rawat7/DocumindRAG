@@ -133,7 +133,7 @@ function CitationSource({ id, marker, status, source, failure, onClose, onRetry 
       id={panelId}
       aria-labelledby={headingId}
       onKeyDown={handleKeyDown}
-      style={{ border: '1px solid currentColor', padding: '0.5em 1em', margin: '0.5em 0' }}
+      className="source-panel"
     >
       <h2 id={headingId} ref={headingRef} tabIndex={-1}>
         {isPositiveInteger(marker) ? `Source [${marker}]` : 'Source'}
@@ -152,21 +152,27 @@ function CitationSource({ id, marker, status, source, failure, onClose, onRetry 
             <strong>Document:</strong> <bdi>{passage.filename}</bdi>
             {passage.pages !== null && `, ${passage.pages}`}
           </p>
-          <p dir="auto" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+          <p
+            className="source-passage"
+            dir="auto"
+            style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+          >
             {passage.text}
           </p>
         </>
       )}
 
-      {canRetry && (
-        <button type="button" onClick={handleRetry}>
-          Retry
-        </button>
-      )}
+      <div className="actions">
+        {canRetry && (
+          <button type="button" onClick={handleRetry}>
+            Retry
+          </button>
+        )}
 
-      <button type="button" onClick={() => onClose?.()}>
-        Close
-      </button>
+        <button type="button" onClick={() => onClose?.()}>
+          Close
+        </button>
+      </div>
     </section>
   )
 }

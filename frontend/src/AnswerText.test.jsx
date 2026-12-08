@@ -37,12 +37,11 @@ const answer = (content, citations, extra = {}) => ({
 const markerNodes = (container) => [...container.querySelectorAll('[data-citation-marker]')]
 
 describe('an assistant answer without citations', () => {
-  it('is one pre-wrapped paragraph of literal text', () => {
+  it('is one paragraph, with a marker that cites nothing left as text', () => {
     const { container } = render(<AnswerText message={answer('See [1] and [2].\nNext line.', [])} />)
     const paragraph = container.querySelector('p')
 
     expect(paragraph.textContent).toBe('See [1] and [2].\nNext line.')
-    expect(paragraph.style.whiteSpace).toBe('pre-wrap')
     expect(markerNodes(container)).toEqual([])
     expect(screen.queryByText('Sources')).not.toBeInTheDocument()
     expect(screen.queryByRole('list')).not.toBeInTheDocument()
@@ -61,7 +60,6 @@ describe('an assistant answer with citations', () => {
     const nodes = markerNodes(container)
 
     expect(container.querySelector('p').textContent).toBe('Fact [1], and more [2].')
-    expect(container.querySelector('p').style.whiteSpace).toBe('pre-wrap')
     expect(nodes.map((node) => node.textContent)).toEqual(['[1]', '[2]'])
     expect(nodes.every((node) => node.style.fontWeight === 'bold')).toBe(true)
   })
@@ -138,7 +136,8 @@ describe('an assistant answer with citations', () => {
     const { container } = render(<AnswerText message={answer('a [1] b [2] `[1]`', [cite(1, 1)])} />)
 
     expect(markerNodes(container)).toHaveLength(1)
-    expect(container.querySelector('p').textContent).toBe('a [1] b [2] `[1]`')
+    expect(container.querySelector('p').textContent).toBe('a [1] b [2] [1]')
+    expect(container.querySelector('code').textContent).toBe('[1]')
   })
 
   it('shows the same list for repeated markers once', () => {
@@ -222,7 +221,7 @@ describe('user messages and unusual data', () => {
   it('does not fail on a missing or non-string content, or a missing message', () => {
     for (const message of [answer(undefined, []), answer(null, [cite(1, 1)]), answer(5, [cite(1, 1)]), undefined, null, {}]) {
       const { container, unmount } = render(<AnswerText message={message} />)
-      expect(container.querySelector('p').textContent).toBe('')
+      expect(container.querySelector('.message-text').textContent).toBe('')
       unmount()
     }
   })
@@ -285,7 +284,6 @@ describe('markers and Sources entries as buttons', () => {
       expect(button).toBeEnabled()
     }
     expect(container.querySelector('p').textContent).toBe(INTERACTIVE_TEXT)
-    expect(container.querySelector('p').style.whiteSpace).toBe('pre-wrap')
   })
 
   it('names a marker button "Show source [n]", which contains the text that is shown', () => {
@@ -333,7 +331,8 @@ describe('markers and Sources entries as buttons', () => {
     const { container } = interactive({}, answer('a [1] b [9] `[1]`', [cite(1, 1)], { id: 8 }))
 
     expect(container.querySelectorAll('p button')).toHaveLength(1)
-    expect(container.querySelector('p').textContent).toBe('a [1] b [9] `[1]`')
+    expect(container.querySelector('p').textContent).toBe('a [1] b [9] [1]')
+    expect(container.querySelector('code button')).toBeNull()
   })
 
   it('does not fail on malformed citations: no buttons, no list', () => {
@@ -779,5 +778,86 @@ describe('the open citation: aria-expanded, aria-controls and the panel', () => 
     expect(screen.getAllByText('the source panel')).toHaveLength(1)
     await user.click(container.querySelector('p button'))
     expect(onOpenCitation).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ---- Markdown -------------------------------------------------------------------------------
+
+describe('Markdown in an assistant answer', () => {
+  const show = (content, citations = [], props = {}) =>
+    render(<AnswerText message={answer(content, citations)} {...props} />)
+
+  it('renders headings, bold, italic and both kinds of list', () => {
+    const { container } = show('### Title\n\n**bold** and *italic*\n\n- one\n- two\n\n1. first\n2. second')
+
+    expect(screen.getByRole('heading', { level: 3, name: 'Title' })).toBeInTheDocument()
+    expect(container.querySelector('strong').textContent).toBe('bold')
+    expect(container.querySelector('em').textContent).toBe('italic')
+    expect(container.querySelectorAll('ul > li')).toHaveLength(2)
+    expect(container.querySelectorAll('ol > li')).toHaveLength(2)
+    expect(container.textContent).not.toMatch(/[#*]/)
+  })
+
+  it('renders a table inside its own scrolling box, keeping column alignment', () => {
+    const { container } = show('| Name | Score |\n| --- | ---: |\n| A | 1 |')
+
+    expect(container.querySelector('.table-scroll > table')).not.toBeNull()
+    expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Name', 'Score'])
+    expect(screen.getByRole('cell', { name: '1' })).toHaveStyle({ textAlign: 'right' })
+  })
+
+  it('tells inline code from a fenced block, and keeps the block as written', () => {
+    const { container } = show('Use `x = 1`.\n\n```python\ndef f():\n    return [1]\n```', [cite(1, 1)])
+
+    expect(container.querySelector('p code').textContent).toBe('x = 1')
+    expect(container.querySelector('pre code').textContent).toBe('def f():\n    return [1]\n')
+    expect(markerNodes(container)).toEqual([])
+  })
+
+  it('keeps citation markers working in headings, bold text, lists and tables', () => {
+    const { container } = show(
+      '## Head [1]\n\n**Note:**[1] and **bold [1]**\n\n- item [1]\n\n| a |\n| - |\n| cell [1] |',
+      [cite(1, 1)],
+      { onOpenCitation: () => {} },
+    )
+
+    expect(screen.getAllByRole('button', { name: 'Show source [1]' })).toHaveLength(6) // 5 + the entry
+    expect([...container.querySelectorAll('strong')].map((node) => node.textContent)).toEqual([
+      'Note:',
+      'bold [1]',
+      'Sources',
+    ])
+  })
+
+  it('opens http links in a new tab and makes no link of anything else', () => {
+    const { container } = show('[site](https://example.com) [bad](javascript:alert(1)) [local](/documents)')
+
+    const links = container.querySelectorAll('a')
+    expect(links).toHaveLength(1)
+    expect(links[0]).toHaveAttribute('href', 'https://example.com')
+    expect(links[0]).toHaveAttribute('target', '_blank')
+    expect(links[0]).toHaveAttribute('rel', 'noopener noreferrer nofollow')
+  })
+
+  it('loads no image and builds no element from raw HTML', () => {
+    const { container } = show('![a chart](https://example.com/x.png)\n\n<img src="x" onerror="alert(1)">')
+
+    expect(container.querySelector('img')).toBeNull()
+    expect(container).toHaveTextContent('a chart')
+    expect(container).toHaveTextContent('<img src="x" onerror="alert(1)">')
+  })
+
+  it('leaves single tildes alone', () => {
+    const { container } = show('Takes ~5 to ~10 minutes.')
+
+    expect(container.querySelector('del')).toBeNull()
+    expect(container).toHaveTextContent('Takes ~5 to ~10 minutes.')
+  })
+
+  it('leaves Markdown in a user message as typed', () => {
+    const { container } = render(<AnswerText message={answer('**not bold**', [], { role: 'user' })} />)
+
+    expect(container.querySelector('p').textContent).toBe('**not bold**')
+    expect(container.querySelector('strong')).toBeNull()
   })
 })
