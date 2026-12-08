@@ -787,6 +787,13 @@ def run_preflight_stage(
                     "chat_settings_and_tracing_guard", False, "general_answers_enabled"
                 )
             ]
+        # CP6.2: the scenarios rebuild the document prompt, so hybrid answers must be off.
+        elif getattr(pre.settings, "hybrid_answers_enabled", False) is not False:
+            settings_checks = [
+                Check(
+                    "chat_settings_and_tracing_guard", False, "hybrid_answers_enabled"
+                )
+            ]
         else:
             settings_checks = [Check("chat_settings_and_tracing_guard", True)]
     except Exception as exc:  # noqa: BLE001 - class name only: messages may name variables

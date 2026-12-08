@@ -3,6 +3,7 @@ import { isValidElement, useMemo } from 'react'
 import AnswerMarkdown from './AnswerMarkdown'
 import { withPlaceholders } from './citationMarkdown'
 import { splitAnswerText } from './citationText'
+import { GENERAL_KNOWLEDGE_LABEL, splitGeneralKnowledge } from './generalKnowledge'
 
 // How a message's text is shown. An assistant answer is rendered as Markdown (see AnswerMarkdown;
 // HTML in it is shown as typed). Each "[n]" that belongs to one of the message's citations is shown
@@ -14,6 +15,9 @@ import { splitAnswerText } from './citationText'
 // and is said not to be marked in the answer, so nothing is made up about where it was cited. The
 // list shows only the marker and, when the message has a valid page range, the pages: no document
 // id, chunk, hash or code, and no file name (that needs the source request).
+//
+// When an answer has the general-knowledge heading (see generalKnowledge.js), what follows it is
+// shown as a separate, labelled block. The stored text is not changed.
 //
 // Only assistant messages carry citations. A user message is one pre-wrapped paragraph of plain
 // text whatever it contains.
@@ -137,13 +141,24 @@ function AnswerText({ message, onOpenCitation, selectedOrdinal = null, renderSou
     )
   }
 
+  const split = splitGeneralKnowledge(markdown.source)
+  const markdownOf = (source) => (
+    <AnswerMarkdown source={source} markers={markdown.markers} renderMarker={renderMarker} />
+  )
+
   return (
     <>
-      <AnswerMarkdown
-        source={markdown.source}
-        markers={markdown.markers}
-        renderMarker={renderMarker}
-      />
+      {split === null ? (
+        markdownOf(markdown.source)
+      ) : (
+        <>
+          {split.before !== '' && markdownOf(split.before)}
+          <div className="general-knowledge" role="note" aria-label={GENERAL_KNOWLEDGE_LABEL}>
+            <p className="general-knowledge-label">{GENERAL_KNOWLEDGE_LABEL}</p>
+            {markdownOf(split.general)}
+          </div>
+        </>
+      )}
 
       {parts.sources.length > 0 && (
         <div className="sources">

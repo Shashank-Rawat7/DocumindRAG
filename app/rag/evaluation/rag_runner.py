@@ -142,6 +142,9 @@ def run_c11(args: RunnerArgs, deps: RunnerDeps) -> RunnerResult:
         # CP3.1: C11 measures document answers only; refuse before any input or database work.
         if getattr(settings, "general_answers_enabled", False) is not False:
             raise RunnerRefused("GENERAL_ANSWERS_ENABLED")
+        # CP6.2: likewise for hybrid answers, which send a different prompt.
+        if getattr(settings, "hybrid_answers_enabled", False) is not False:
+            raise RunnerRefused("HYBRID_ANSWERS_ENABLED")
         try:
             expectations = deps.load_expectations(args.expectations_path, args.expectations_sha256, args.repo_root)
         except Exception as error:  # noqa: BLE001

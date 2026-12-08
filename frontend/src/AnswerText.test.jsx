@@ -861,3 +861,52 @@ describe('Markdown in an assistant answer', () => {
     expect(container.querySelector('strong')).toBeNull()
   })
 })
+
+describe('a hybrid answer', () => {
+  const HEADING = 'General knowledge (not from your documents):'
+  const block = () => screen.queryByRole('note', { name: HEADING.slice(0, -1) })
+
+  it('puts what follows the heading in its own labelled block, keeping citations outside it', () => {
+    const { container } = render(
+      <AnswerText
+        message={answer(`The document says so [1].\n\n${HEADING}\nParis is in **France**.`, [cite(1, 1)])}
+      />,
+    )
+
+    expect(block()).toHaveTextContent('Paris is in France.')
+    expect(block()).not.toHaveTextContent('The document says so')
+    expect(markerNodes(container)).toHaveLength(1)
+    expect(block().querySelector('[data-citation-marker]')).toBeNull()
+    expect(screen.getByText('Sources')).toBeInTheDocument()
+    expect(container.textContent.match(/General knowledge/g)).toHaveLength(1)
+  })
+
+  it.each([
+    ['on the same line', `${HEADING} Paris is in France.`],
+    ['bold', `**${HEADING}**\nParis is in France.`],
+    ['bold with the colon outside', `**${HEADING.slice(0, -1)}**: Paris is in France.`],
+    ['as a Markdown heading', `### ${HEADING}\nParis is in France.`],
+  ])('recognises the heading %s', (_, tail) => {
+    render(<AnswerText message={answer(`Nothing in the sources.\n${tail}`, [])} />)
+
+    expect(block().querySelector('.markdown').textContent).toBe('Paris is in France.')
+  })
+
+  it.each([
+    ['there is no heading', 'The document says so.'],
+    ['nothing follows the heading', `The document says so.\n${HEADING}`],
+    ['the heading is inside code', `\`\`\`\n${HEADING}\ntext\n\`\`\``],
+    ['it is in the middle of a sentence', `It prints "${HEADING}" before the rest.`],
+    ['it only starts a sentence', 'General knowledge (not from your documents) is marked.'],
+  ])('adds no block when %s', (_, content) => {
+    render(<AnswerText message={answer(content, [])} />)
+
+    expect(block()).toBeNull()
+  })
+
+  it('leaves a user message as typed', () => {
+    render(<AnswerText message={answer(`${HEADING} mine`, [], { role: 'user' })} />)
+
+    expect(block()).toBeNull()
+  })
+})

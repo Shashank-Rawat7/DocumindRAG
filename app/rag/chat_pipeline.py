@@ -48,8 +48,15 @@ General answers (CP3.1) are used only when ``settings.general_answers_enabled`` 
 own activation lock in ``chat_config`` keeps off, AND retrieval returned no chunk at all, AND the
 owner has no document in any state (CP3.2). Then ``prepare`` builds the prompt without document
 text, and publishing stores the answer with the server-assigned source ``general``. With any
-chunk retrieved nothing changes: relevance is not judged here. With no chunk, an owner who has a
-document that cannot be searched, or the setting off, still fails as ``no_context``.
+chunk retrieved nothing changes: relevance is not judged here. With no chunk, the setting off
+still fails as ``no_context``, and so does an owner who has a document that cannot be searched,
+unless hybrid answers are on (CP2).
+
+Hybrid answers (CP6.2) are used only when ``settings.hybrid_answers_enabled`` is on and chunks
+were retrieved. The hybrid prompt is used only if it renders exactly the sources the document
+prompt would, in the same order; otherwise the document prompt is used and the log says why.
+Publishing is the same as for a document answer: no attribution is stored. With no chunk and
+general answers also on, the general prompt is used whether or not the owner has documents.
 
 Logging: ids and outcome names only, never the question, an answer, a chunk or an exception text.
 
@@ -109,6 +116,7 @@ from app.rag.chat_prompt import (
     PromptBuildError,
     add_history,
     build_general_prompt,
+    build_hybrid_prompt,
     build_prompt,
     history_room,
 )
@@ -614,6 +622,38 @@ def _read_decision(
     return None
 
 
+def _hybrid_or_document_prompt(
+    request_id: int, query: str, chunks: list
+) -> BuiltPrompt:
+    """The hybrid prompt if it keeps the document prompt's sources, else the document prompt.
+
+    Document evidence comes before general knowledge (CP6.2). Only the two errors the builders
+    raise for a prompt that cannot be fitted fall back; anything else propagates. A failure of
+    the document prompt is not caught here: it is the pipeline's usual failure.
+    """
+    document = build_prompt(query, chunks)
+    try:
+        hybrid = build_hybrid_prompt(query, chunks)
+    except (NoUsableContextError, PromptBuildError) as exc:
+        unused = type(exc).__name__
+    else:
+        if _source_identities(hybrid) == _source_identities(document):
+            logger.info("chat pipeline request_id=%s prompt=hybrid", request_id)
+            return hybrid
+        unused = "fewer_sources"
+    logger.info(
+        "chat pipeline request_id=%s prompt=document hybrid_unused=%s",
+        request_id,
+        unused,
+    )
+    return document
+
+
+def _source_identities(prompt: BuiltPrompt) -> list[tuple[int, int]]:
+    """Which chunk was rendered as which marker, in order."""
+    return [(source.marker, source.chunk.chunk_id) for source in prompt.sources]
+
+
 def _with_history(
     db: Session,
     owner_id: int,
@@ -675,10 +715,10 @@ def run_chat_pipeline(
     or is not storable.
 
     With ``settings.general_answers_enabled``, a question for which retrieval returns no chunk,
-    from an owner who has no document at all, is answered from the model's general knowledge
-    instead of failing as ``no_context``. Quota,
-    settlement, retry and publication rules are the same; the answer has no citations and is
-    stored with the source ``general``.
+    from an owner who has no document at all (or, with ``hybrid_answers_enabled``, from any
+    owner), is answered from the model's general knowledge instead of failing as ``no_context``.
+    Quota, settlement, retry and publication rules are the same; the answer has no citations and
+    is stored with the source ``general``.
 
     With ``settings.answer_tags_enabled``, a reply without a sound, non-empty envelope
     (``ENVELOPE_FAILURES``) fails as ``invalid_response``: nothing of it is published, usage is
@@ -797,14 +837,18 @@ def run_chat_pipeline(
                         top_k=TOP_K,
                     )
                     counts["chunk_count"] = len(chunks)
-                    # General only for an owner with no document at all: one that cannot be
-                    # searched yet (or any more) still means no_context. Chunks that are
-                    # retrieved but do not fit or are irrelevant take the document path.
-                    # Asked only when the answer matters: setting on and nothing retrieved.
+                    # Without hybrid answers, general only for an owner with no document at
+                    # all: one that cannot be searched yet (or any more) still means
+                    # no_context. With them (CP2), nothing retrieved is enough. Retrieved
+                    # chunks never come here: the prompt tells the model to ignore the ones
+                    # that do not help. Ownership is asked only when it decides the answer.
                     general = (
                         settings.general_answers_enabled
                         and not chunks
-                        and not _owner_has_documents(db, owner_id)
+                        and (
+                            settings.hybrid_answers_enabled
+                            or not _owner_has_documents(db, owner_id)
+                        )
                     )
             with timed("chat.prompt_build") as counts:
                 if general:
@@ -813,6 +857,8 @@ def run_chat_pipeline(
                     prompt = build_prompt(
                         query, chunks, prompt_version=_TAGGED_PROMPT_VERSION
                     )
+                elif settings.hybrid_answers_enabled:
+                    prompt = _hybrid_or_document_prompt(request_id, query, chunks)
                 else:
                     prompt = build_prompt(query, chunks)
                 counts["reservation_tokens"] = getattr(prompt, "reservation_tokens", None)

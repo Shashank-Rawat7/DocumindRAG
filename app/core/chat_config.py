@@ -10,7 +10,8 @@ Design rules (C9.1):
   ``load_chat_settings`` asks the application's ``Settings`` class (app/core/config.py) for
   ``groq_api_key``, ``chat_daily_token_limit``, ``chat_model``,
   ``chat_contextualization_enabled``, ``chat_answer_tags_enabled``,
-  ``chat_general_answers_enabled`` and ``chat_history_enabled``, so these variables are
+  ``chat_general_answers_enabled``, ``chat_history_enabled`` and
+  ``chat_hybrid_answers_enabled``, so these variables are
   configured the same way as every other setting: the process environment, or the ``.env``
   file, the environment winning. ``Settings`` is built lazily, when this function runs (the
   import of ``app.core.config`` is inside the function), never at import of this module. The
@@ -44,6 +45,7 @@ ENV_CONTEXTUALIZATION_ENABLED = "CHAT_CONTEXTUALIZATION_ENABLED"
 ENV_ANSWER_TAGS_ENABLED = "CHAT_ANSWER_TAGS_ENABLED"
 ENV_GENERAL_ANSWERS_ENABLED = "CHAT_GENERAL_ANSWERS_ENABLED"
 ENV_HISTORY_ENABLED = "CHAT_HISTORY_ENABLED"
+ENV_HYBRID_ANSWERS_ENABLED = "CHAT_HYBRID_ANSWERS_ENABLED"
 
 # Activation lock (R5.3.4, D7): follow-up question contextualization stays off until it has
 # been evaluated and explicitly approved. While this is False the environment variable cannot
@@ -67,6 +69,16 @@ GENERAL_ANSWERS_ACTIVATION_APPROVED: Final = True
 # still off unless CHAT_HISTORY_ENABLED=true. Changing this is a reviewed code change, never
 # configuration.
 HISTORY_ACTIVATION_APPROVED: Final = True
+
+# Activation lock (CP6): answers that add general knowledge to retrieved sources. Approved for
+# activation (CP2) although the CP6.3 evaluation verdict was FAIL. Known limitations: no stored
+# attribution for such an answer; nothing verifies that the model separates the two parts or
+# cites its sources; the heading is sometimes misformatted or missing; conflicting sources are
+# not always announced; Hindi questions are sometimes answered in English; instructions planted
+# in documents are sometimes followed. It is still off unless
+# CHAT_HYBRID_ANSWERS_ENABLED=true. Changing this is a reviewed code change, never
+# configuration.
+HYBRID_ANSWERS_ACTIVATION_APPROVED: Final = True
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
@@ -117,6 +129,10 @@ _HISTORY_WITH_TAGS = (
     f"{ENV_HISTORY_ENABLED} and {ENV_ANSWER_TAGS_ENABLED} cannot both be enabled: "
     "the combination is not supported"
 )
+_HYBRID_WITH_TAGS = (
+    f"{ENV_HYBRID_ANSWERS_ENABLED} and {ENV_ANSWER_TAGS_ENABLED} cannot both be enabled: "
+    "the combination is not supported"
+)
 
 
 class ChatConfigError(Exception):
@@ -134,6 +150,7 @@ class ChatSettings:
     answer_tags_enabled: bool = False
     general_answers_enabled: bool = False
     history_enabled: bool = False
+    hybrid_answers_enabled: bool = False
 
     def __post_init__(self) -> None:
         # The loader is not the only way to build this object, so the lock is checked here too.
@@ -193,6 +210,20 @@ class ChatSettings:
             )
         if self.history_enabled and self.answer_tags_enabled:
             raise ChatConfigError(f"invalid chat configuration: {_HISTORY_WITH_TAGS}")
+        if type(self.hybrid_answers_enabled) is not bool:
+            raise ChatConfigError(
+                "invalid chat configuration: hybrid_answers_enabled must be a bool"
+            )
+        if (
+            self.hybrid_answers_enabled
+            and HYBRID_ANSWERS_ACTIVATION_APPROVED is not True
+        ):
+            raise ChatConfigError(
+                f"invalid chat configuration: {ENV_HYBRID_ANSWERS_ENABLED} cannot be "
+                "enabled: hybrid answers activation is not approved in this build"
+            )
+        if self.hybrid_answers_enabled and self.answer_tags_enabled:
+            raise ChatConfigError(f"invalid chat configuration: {_HYBRID_WITH_TAGS}")
 
 
 def _check_constants() -> None:
@@ -370,9 +401,29 @@ def _read_history_enabled(raw: object, problems: list[str]) -> bool:
     return True
 
 
+def _read_hybrid_answers_enabled(raw: object, problems: list[str]) -> bool:
+    if raw is None:
+        return False
+    if type(raw) is not str or raw not in ("true", "false"):
+        problems.append(
+            f'{ENV_HYBRID_ANSWERS_ENABLED} must be exactly "true" or "false" when set '
+            "(unset it to leave hybrid answers disabled)"
+        )
+        return False
+    if raw == "false":
+        return False
+    if HYBRID_ANSWERS_ACTIVATION_APPROVED is not True:
+        problems.append(
+            f'{ENV_HYBRID_ANSWERS_ENABLED} cannot be "true": hybrid answers activation is '
+            "not approved in this build"
+        )
+        return False
+    return True
+
+
 def _central_values() -> tuple[object, ...]:
     """The raw (limit, key, model, contextualization flag, answer tags flag, general answers
-    flag, history flag) from ``Settings`` (env, then .env).
+    flag, history flag, hybrid answers flag) from ``Settings`` (env, then .env).
 
     ``app.core.config`` is imported here, not at module level, so importing this module stays
     free of any configuration or database work. ``Settings`` is built fresh, so a change to the
@@ -407,6 +458,7 @@ def _central_values() -> tuple[object, ...]:
         central.chat_answer_tags_enabled,
         central.chat_general_answers_enabled,
         central.chat_history_enabled,
+        central.chat_hybrid_answers_enabled,
     )
 
 
@@ -425,6 +477,7 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
             raw_answer_tags,
             raw_general_answers,
             raw_history,
+            raw_hybrid_answers,
         ) = _central_values()
     else:
         raw_limit = environ.get(ENV_DAILY_TOKEN_LIMIT)
@@ -434,6 +487,7 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
         raw_answer_tags = environ.get(ENV_ANSWER_TAGS_ENABLED)
         raw_general_answers = environ.get(ENV_GENERAL_ANSWERS_ENABLED)
         raw_history = environ.get(ENV_HISTORY_ENABLED)
+        raw_hybrid_answers = environ.get(ENV_HYBRID_ANSWERS_ENABLED)
     problems: list[str] = []
     daily_limit = _read_daily_limit(raw_limit, problems)
     api_key = _read_api_key(raw_key, problems)
@@ -442,12 +496,15 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
     answer_tags = _read_answer_tags_enabled(raw_answer_tags, problems)
     general_answers = _read_general_answers_enabled(raw_general_answers, problems)
     history = _read_history_enabled(raw_history, problems)
+    hybrid_answers = _read_hybrid_answers_enabled(raw_hybrid_answers, problems)
     if answer_tags and contextualization:
         problems.append(_BOTH_ENABLED)
     if general_answers and answer_tags:
         problems.append(_GENERAL_WITH_TAGS)
     if history and answer_tags:
         problems.append(_HISTORY_WITH_TAGS)
+    if hybrid_answers and answer_tags:
+        problems.append(_HYBRID_WITH_TAGS)
     # _read_daily_limit checked the untagged minimum; tags raise it.
     if (
         answer_tags
@@ -468,4 +525,5 @@ def load_chat_settings(environ: Mapping[str, str] | None = None) -> ChatSettings
         answer_tags_enabled=answer_tags,
         general_answers_enabled=general_answers,
         history_enabled=history,
+        hybrid_answers_enabled=hybrid_answers,
     )

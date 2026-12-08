@@ -161,6 +161,7 @@ def test_the_central_settings_supply_the_flag(monkeypatch):
         chat_answer_tags_enabled=None,
         chat_general_answers_enabled="true",
         chat_history_enabled=None,
+        chat_hybrid_answers_enabled=None,
     )
     monkeypatch.setattr(config, "load_settings", lambda: central)
     assert load_chat_settings().general_answers_enabled is True

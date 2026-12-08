@@ -353,6 +353,21 @@
 
 /* Markdown in an answer. Blocks are spaced by the gap; single line breaks inside a paragraph are
    kept, as they were when answers were plain text. */
+.general-knowledge {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-strong);
+}
+
+.general-knowledge-label {
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
 .markdown {
   display: flex;
   flex-direction: column;
